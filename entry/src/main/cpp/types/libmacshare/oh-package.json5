@@ -1,0 +1,6 @@
+{
+  "name": "libmacshare.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Apple High Performance Screen Sharing (4:2:0 HW Decode) native module"
+}

@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Apple High Performance Screen Sharing 4:2:0 HW Decode Test"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Mac Screen Share 4:2:0 Test"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "MacDeck"
+    },
+    {
+      "name": "mic_reason",
+      "value": "用于远程桌面语音直接输入文字"
+    }
+  ]
+}
