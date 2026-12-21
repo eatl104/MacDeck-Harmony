@@ -906,6 +906,7 @@ struct Index {
     this.lastRdpProfile = item;
     this.lastRdpPassword = password;
     this.activeRdpHostKey = `${item.username.trim()}@${item.host.trim()}:${item.port}`;
+    const shareDir = this.getRdpShareDir();
     const ok = macshare.connectRdp(
       item.host.trim(),
       item.port,
@@ -914,7 +915,8 @@ struct Index {
       item.domain ? item.domain.trim() : '',
       0,
       0,
-      item.fingerprint ? item.fingerprint : ''
+      item.fingerprint ? item.fingerprint : '',
+      shareDir
     );
     if (ok) {
       this.connected = true;

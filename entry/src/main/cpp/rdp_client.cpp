@@ -23,6 +23,8 @@ extern "C" int ossl_legacy_provider_init(const OSSL_CORE_HANDLE* handle,
                                          const OSSL_DISPATCH* in,
                                          const OSSL_DISPATCH** out,
                                          void** provctx);
+extern "C" BOOL rdpdr_VirtualChannelEntryEx(PCHANNEL_ENTRY_POINTS_EX pEntryPoints, PVOID pInitHandle);
+extern "C" BOOL rdpsnd_VirtualChannelEntryEx(PCHANNEL_ENTRY_POINTS_EX pEntryPoints, PVOID pInitHandle);
 
 #include <algorithm>
 #include <cerrno>
@@ -175,22 +177,35 @@ BOOL cb_pre_connect(freerdp* instance) {
     s->DeviceRedirection = TRUE;
     s->RedirectDrives = FALSE;
 #ifdef __OHOS__
-    const char* share_dir = "/data/storage/el2/base/files/rdp_share";
-    ::mkdir(share_dir, 0777);
-    ::chmod(share_dir, 0777);
+    std::string share_dir = "/data/storage/el2/base/haps/entry/files/rdp_share";
+    auto* my = reinterpret_cast<MyRdpContext*>(instance->context);
+    if (my && my->self && !my->self->share_dir().empty()) {
+        share_dir = my->self->share_dir();
+    }
+    ::mkdir(share_dir.c_str(), 0777);
+    ::chmod(share_dir.c_str(), 0777);
     struct statvfs sv{};
-    int sv_ret = ::statvfs(share_dir, &sv);
-    int w_ok = ::access(share_dir, R_OK | W_OK);
+    int sv_ret = ::statvfs(share_dir.c_str(), &sv);
+    int w_ok = ::access(share_dir.c_str(), R_OK | W_OK);
     char* drive_args[3] = {
         const_cast<char*>("drive"),
         const_cast<char*>("MacDeck"),
-        const_cast<char*>(share_dir)
+        const_cast<char*>(share_dir.c_str())
     };
     BOOL add_ok = freerdp_client_add_device_channel(s, 3, drive_args);
-    int load_rc = freerdp_channels_load_plugin(instance->context->channels, instance->settings,
-                                               "rdpdr", instance->settings);
-    LOGI("rdpdr init: add_ok=%d load_rc=%d w_ok=%d sv_ret=%d bavail=%llu frsize=%lu",
-         add_ok ? 1 : 0, load_rc, w_ok, sv_ret,
+    int load_rc = freerdp_channels_client_load_ex(instance->context->channels, instance->settings,
+                                                  rdpdr_VirtualChannelEntryEx, instance->settings);
+    // Windows RDP Server requires rdpsnd static channel to be present for rdpdr drive redirection to finish handshake
+    char* snd_params[2] = {
+        const_cast<char*>("rdpsnd"),
+        const_cast<char*>("sys:fake")
+    };
+    freerdp_client_add_static_channel(s, 2, snd_params);
+    ADDIN_ARGV* snd_args = freerdp_static_channel_collection_find(s, "rdpsnd");
+    int snd_rc = snd_args ? freerdp_channels_client_load_ex(instance->context->channels, instance->settings,
+                                                            rdpsnd_VirtualChannelEntryEx, snd_args) : -1;
+    LOGI("rdpdr init: dir=%s add_ok=%d load_rc=%d snd_rc=%d w_ok=%d sv_ret=%d bavail=%llu frsize=%lu",
+         share_dir.c_str(), add_ok ? 1 : 0, load_rc, snd_rc, w_ok, sv_ret,
          static_cast<unsigned long long>(sv.f_bavail),
          static_cast<unsigned long>(sv.f_frsize));
 #endif

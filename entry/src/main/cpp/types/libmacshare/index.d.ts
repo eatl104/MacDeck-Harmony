@@ -35,7 +35,8 @@ export const connectRdp: (
   domain?: string,
   width?: number,
   height?: number,
-  expectedFingerprint?: string
+  expectedFingerprint?: string,
+  shareDir?: string
 ) => boolean;
 
 export interface AliveSessions {

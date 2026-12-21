@@ -62,8 +62,8 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
 }
 
 napi_value NapiConnectRdp(napi_env env, napi_callback_info info) {
-    size_t argc = 8;
-    napi_value args[8]{};
+    size_t argc = 9;
+    napi_value args[9]{};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     macshare::RdpConnectConfig cfg;
@@ -88,6 +88,9 @@ napi_value NapiConnectRdp(napi_env env, napi_callback_info info) {
     }
     if (argc >= 8) {
         cfg.expected_fingerprint = get_utf8(env, args[7]);
+    }
+    if (argc >= 9) {
+        cfg.share_dir = get_utf8(env, args[8]);
     }
 
     bool ok = macshare::AppController::instance().connect_rdp(cfg);

@@ -23,6 +23,7 @@ struct RdpConnectConfig {
     std::string password;
     std::string domain;
     std::string expected_fingerprint;
+    std::string share_dir;
     uint32_t width = 1280;
     uint32_t height = 720;
 };
@@ -82,6 +83,7 @@ public:
 
     RdpSessionStats stats() const;
     bool is_running() const { return running_.load(); }
+    const std::string& share_dir() const { return cfg_.share_dir; }
     uint64_t decoded_frames() const { return frames_.load(); }
 
     // Called from FreeRDP C callbacks

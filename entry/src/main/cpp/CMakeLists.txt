@@ -40,6 +40,8 @@ target_link_libraries(macshare PUBLIC
     "${RDP_PREBUILT_DIR}/lib/libfreerdp-client2.a"
     "${RDP_PREBUILT_DIR}/lib/freerdp2/librdpdr-client.a"
     "${RDP_PREBUILT_DIR}/lib/freerdp2/libdrive-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/librdpsnd-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/librdpsnd-client-fake.a"
     "${RDP_PREBUILT_DIR}/lib/freerdp2/libcliprdr-client.a"
     "${RDP_PREBUILT_DIR}/lib/freerdp2/libdrdynvc-client.a"
     "${RDP_PREBUILT_DIR}/lib/freerdp2/libdisp-client.a"
