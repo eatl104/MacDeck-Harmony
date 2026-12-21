@@ -22,7 +22,12 @@ public:
 
     bool connect(const ConnectConfig& cfg);
     bool connect_rdp(const RdpConnectConfig& cfg);
+    bool switch_session(ActiveDesktopMode mode);
     void disconnect();
+    void disconnect_mode(ActiveDesktopMode mode);
+    bool is_mac_running() const { return client_.is_running(); }
+    bool is_rdp_running() const { return rdp_client_.is_running(); }
+    ActiveDesktopMode active_mode() const { return active_mode_.load(); }
     void send_pointer(float nx, float ny, uint8_t buttons);
     void send_scroll(float nx, float ny, int dx, int dy);
     void click_at_cursor(int button); // 1 = left, 2 = right, 3 = double left
@@ -30,7 +35,10 @@ public:
     void send_key_tap(uint32_t keysym, uint32_t mod_mask);
     void send_text(const std::string& text);
     void send_clipboard(const std::string& text);
+    bool send_clipboard_image_fd(int local_fd);
     std::string get_server_clipboard();
+    AppleHpClient::ClipboardImageInfo get_server_clipboard_image_info();
+    bool save_server_clipboard_image_fd(int local_fd);
     void request_keyframe();
     void set_audio_muted(bool muted);
     SessionStats get_stats();
@@ -61,6 +69,7 @@ private:
     uint32_t last_vdisp_h_ = 0;
     float active_scale_ = 0.5f;
     bool active_use_vdisp_ = false;
+    bool mac_user_muted_ = true;
     VideoCodec active_codec_ = VideoCodec::kHevc;
 
     std::atomic<float> cursor_x_{0.5f};

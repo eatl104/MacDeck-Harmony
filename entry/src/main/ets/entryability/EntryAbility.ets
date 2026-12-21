@@ -1,8 +1,55 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { systemShare } from '@kit.ShareKit';
+
+export interface IncomingShareItem {
+  uri: string;
+  title: string;
+}
 
 export default class EntryAbility extends UIAbility {
-  onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {}
+  private shareSeq: number = 0;
+
+  private handleIncomingShareWant(want: Want): void {
+    if (!want) return;
+    const action = want.action || '';
+    if (action !== 'ohos.want.action.sendData' && !want.uri) {
+      return;
+    }
+    systemShare.getSharedData(want).then((data: systemShare.SharedData) => {
+      const records = data.getRecords();
+      const items: IncomingShareItem[] = [];
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        if (rec.uri) {
+          items.push({ uri: rec.uri, title: rec.title || '' });
+        }
+      }
+      if (items.length === 0 && want.uri) {
+        items.push({ uri: want.uri, title: '' });
+      }
+      if (items.length > 0) {
+        this.shareSeq++;
+        AppStorage.setOrCreate('pendingShareItems', JSON.stringify(items));
+        AppStorage.setOrCreate('pendingShareSeq', this.shareSeq);
+      }
+    }).catch(() => {
+      if (want.uri) {
+        const items: IncomingShareItem[] = [{ uri: want.uri, title: '' }];
+        this.shareSeq++;
+        AppStorage.setOrCreate('pendingShareItems', JSON.stringify(items));
+        AppStorage.setOrCreate('pendingShareSeq', this.shareSeq);
+      }
+    });
+  }
+
+  onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    this.handleIncomingShareWant(want);
+  }
+
+  onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    this.handleIncomingShareWant(want);
+  }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     windowStage.getMainWindow((err, win) => {

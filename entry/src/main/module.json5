@@ -23,6 +23,9 @@
         "name": "ohos.permission.VIBRATE"
       },
       {
+        "name": "ohos.permission.STORE_PERSISTENT_DATA"
+      },
+      {
         "name": "ohos.permission.MICROPHONE",
         "reason": "$string:mic_reason",
         "usedScene": {
@@ -50,6 +53,28 @@
             ],
             "actions": [
               "action.system.home"
+            ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.sendData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "utd": "general.object",
+                "maxFileSupported": 20
+              },
+              {
+                "scheme": "file",
+                "utd": "general.image",
+                "maxFileSupported": 20
+              },
+              {
+                "scheme": "file",
+                "utd": "general.media",
+                "maxFileSupported": 20
+              }
             ]
           }
         ]

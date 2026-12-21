@@ -2,6 +2,9 @@
 #include "debug_log.h"
 
 #include <freerdp/freerdp.h>
+#include <freerdp/addin.h>
+#include <freerdp/client/channels.h>
+#include <freerdp/client/cmdline.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/input.h>
 #include <freerdp/settings.h>
@@ -10,6 +13,9 @@
 #include <winpr/ssl.h>
 #include <winpr/synch.h>
 #include <winpr/wlog.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 #include <openssl/core.h>
 #include <openssl/provider.h>
 
@@ -163,6 +169,31 @@ BOOL cb_pre_connect(freerdp* instance) {
     s->RemoteFxCodec = TRUE;
     s->NSCodec = TRUE;
     s->FrameMarkerCommandEnabled = TRUE;
+
+    // Enable RDP Drive Redirection (\\tsclient\MacDeck) for zero-SSH Windows file transfer
+    freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0);
+    s->DeviceRedirection = TRUE;
+    s->RedirectDrives = FALSE;
+#ifdef __OHOS__
+    const char* share_dir = "/data/storage/el2/base/files/rdp_share";
+    ::mkdir(share_dir, 0777);
+    ::chmod(share_dir, 0777);
+    struct statvfs sv{};
+    int sv_ret = ::statvfs(share_dir, &sv);
+    int w_ok = ::access(share_dir, R_OK | W_OK);
+    char* drive_args[3] = {
+        const_cast<char*>("drive"),
+        const_cast<char*>("MacDeck"),
+        const_cast<char*>(share_dir)
+    };
+    BOOL add_ok = freerdp_client_add_device_channel(s, 3, drive_args);
+    int load_rc = freerdp_channels_load_plugin(instance->context->channels, instance->settings,
+                                               "rdpdr", instance->settings);
+    LOGI("rdpdr init: add_ok=%d load_rc=%d w_ok=%d sv_ret=%d bavail=%llu frsize=%lu",
+         add_ok ? 1 : 0, load_rc, w_ok, sv_ret,
+         static_cast<unsigned long long>(sv.f_bavail),
+         static_cast<unsigned long>(sv.f_frsize));
+#endif
     return TRUE;
 }
 
@@ -292,6 +323,9 @@ BOOL cb_wlog_message(const wLogMessage* msg) {
     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MacShareRDP",
                  "[WLog %u] %{public}s", msg->Level, msg->TextString);
 #endif
+    if (msg->Level >= WLOG_WARN) {
+        DIAG_LOG("MacShareRDP", "[WLog %u] %s", msg->Level, msg->TextString);
+    }
     if (msg->Level >= WLOG_ERROR) {
         std::lock_guard<std::mutex> lk(g_wlog_mu);
         g_last_wlog_err = msg->TextString;
@@ -654,6 +688,16 @@ void RdpClient::drain_inputs_on_worker(rdp_freerdp* inst) {
                 break;
             }
             case RdpInputOp::Kind::kRefresh: {
+                // Immediately blit cached GDI framebuffer for <5ms instant session switch
+                if (inst->context && inst->context->gdi && inst->context->gdi->primary_buffer) {
+                    rdpGdi* gdi = inst->context->gdi;
+                    on_end_paint(
+                        gdi->primary_buffer,
+                        static_cast<uint32_t>(gdi->width),
+                        static_cast<uint32_t>(gdi->height),
+                        static_cast<uint32_t>(gdi->stride)
+                    );
+                }
                 if (inst->update && inst->update->RefreshRect) {
                     RECTANGLE_16 rect{};
                     rect.left = 0;

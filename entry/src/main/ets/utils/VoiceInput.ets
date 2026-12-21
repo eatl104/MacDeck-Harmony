@@ -13,7 +13,8 @@ export class VoiceInputController {
   private engine: speechRecognizer.SpeechRecognitionEngine | null = null;
   private listening: boolean = false;
   private sessionId: string = '';
-  private lastPartial: string = '';
+  private committedText: string = '';
+  private currentPartial: string = '';
   private finalSent: boolean = false;
   private cbs: VoiceCallbacks | null = null;
 
@@ -37,22 +38,38 @@ export class VoiceInputController {
 
   private async ensureEngine(): Promise<speechRecognizer.SpeechRecognitionEngine | null> {
     if (this.engine) return this.engine;
-    try {
-      const extra: Record<string, Object> = {
-        'locate': 'CN',
-        'recognizerMode': 'short'
-      };
-      const params: speechRecognizer.CreateEngineParams = {
-        language: 'zh-CN',
-        online: 1,
-        extraParams: extra
-      };
-      this.engine = await speechRecognizer.createEngine(params);
-      return this.engine;
-    } catch (_e) {
-      this.engine = null;
-      return null;
+    // Prefer 'long' mode for better sentence context, punctuation and pause tolerance;
+    // gracefully fall back to 'short' if unsupported on the device.
+    const modes: string[] = ['long', 'short'];
+    for (let i = 0; i < modes.length; i++) {
+      try {
+        const extra: Record<string, Object> = {
+          'locate': 'CN',
+          'recognizerMode': modes[i]
+        };
+        const params: speechRecognizer.CreateEngineParams = {
+          language: 'zh-CN',
+          online: 1,
+          extraParams: extra
+        };
+        this.engine = await speechRecognizer.createEngine(params);
+        if (this.engine) return this.engine;
+      } catch (_e) {
+        this.engine = null;
+      }
     }
+    return null;
+  }
+
+  private mergeText(base: string, seg: string): string {
+    const a = base.trim();
+    const b = seg.trim();
+    if (!a) return b;
+    if (!b) return a;
+    // Some engines return cumulative text in subsequent callbacks; avoid duplication.
+    if (b.startsWith(a)) return b;
+    if (a.endsWith(b)) return a;
+    return `${a}${b}`;
   }
 
   async start(ctx: common.UIAbilityContext, cbs: VoiceCallbacks): Promise<void> {
@@ -75,7 +92,8 @@ export class VoiceInputController {
       return;
     }
 
-    this.lastPartial = '';
+    this.committedText = '';
+    this.currentPartial = '';
     this.finalSent = false;
     this.sessionId = `vs_${Date.now()}`;
 
@@ -87,32 +105,49 @@ export class VoiceInputController {
       onEvent: (_sid: string, _code: number, _msg: string) => {},
       onResult: (_sid: string, result: speechRecognizer.SpeechRecognitionResult) => {
         const txt = result && result.result ? result.result.trim() : '';
-        if (txt.length > 0) {
-          this.lastPartial = txt;
-          if (this.cbs) this.cbs.onPartial(txt);
-        }
-        if (result && (result.isFinal || result.isLast) && !this.finalSent) {
-          this.finalSent = true;
-          this.listening = false;
-          if (this.lastPartial.length > 0 && this.cbs) {
-            this.cbs.onFinal(this.lastPartial);
+        if (result && result.isLast) {
+          const finalText = this.mergeText(this.committedText, txt.length > 0 ? txt : this.currentPartial);
+          this.committedText = finalText;
+          this.currentPartial = '';
+          if (!this.finalSent) {
+            this.finalSent = true;
+            this.listening = false;
+            if (finalText.length > 0 && this.cbs) {
+              this.cbs.onFinal(finalText);
+            }
+            if (this.cbs) this.cbs.onEnd();
           }
-          if (this.cbs) this.cbs.onEnd();
+          return;
+        }
+        if (result && result.isFinal) {
+          if (txt.length > 0) {
+            this.committedText = this.mergeText(this.committedText, txt);
+            this.currentPartial = '';
+            if (this.cbs) this.cbs.onPartial(this.committedText);
+          }
+          return;
+        }
+        if (txt.length > 0) {
+          this.currentPartial = txt;
+          const preview = this.mergeText(this.committedText, this.currentPartial);
+          if (this.cbs) this.cbs.onPartial(preview);
         }
       },
       onComplete: (_sid: string, _msg: string) => {
         this.listening = false;
-        if (!this.finalSent && this.lastPartial.length > 0 && this.cbs) {
+        const finalText = this.mergeText(this.committedText, this.currentPartial);
+        if (!this.finalSent && finalText.length > 0 && this.cbs) {
           this.finalSent = true;
-          this.cbs.onFinal(this.lastPartial);
+          this.cbs.onFinal(finalText);
         }
         if (this.cbs) this.cbs.onEnd();
       },
       onError: (_sid: string, code: number, msg: string) => {
         this.listening = false;
-        if (!this.finalSent && this.lastPartial.length > 0 && this.cbs) {
+        const finalText = this.mergeText(this.committedText, this.currentPartial);
+        if (!this.finalSent && finalText.length > 0 && this.cbs) {
           this.finalSent = true;
-          this.cbs.onFinal(this.lastPartial);
+          this.cbs.onFinal(finalText);
         } else if (this.cbs) {
           this.cbs.onError(msg ? `语音识别失败(${code}): ${msg}` : `语音识别失败(${code})`);
         }
@@ -130,9 +165,9 @@ export class VoiceInputController {
       };
       const startExtra: Record<string, Object> = {
         'recognitionMode': 0,
-        'vadBegin': 3000,
-        'vadEnd': 1200,
-        'maxAudioDuration': 20000
+        'vadBegin': 5000,
+        'vadEnd': 2200,
+        'maxAudioDuration': 60000
       };
       const startParams: speechRecognizer.StartParams = {
         sessionId: this.sessionId,

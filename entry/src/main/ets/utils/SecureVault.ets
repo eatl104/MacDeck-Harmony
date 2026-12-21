@@ -25,34 +25,45 @@ export class SecureVault {
       SecureVault.deletePassword(h, u);
       return true;
     }
-    try {
-      const attr: asset.AssetMap = new Map();
-      attr.set(asset.Tag.ALIAS, alias);
-      attr.set(asset.Tag.SECRET, strToBytes(password));
-      attr.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
-      attr.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
-      asset.addSync(attr);
-      return true;
-    } catch (_e) {
-      // Fallback: remove then add if OVERWRITE unsupported
+    // Try persistent storage first (survives reinstalls when STORE_PERSISTENT_DATA is granted),
+    // then gracefully fall back to standard AssetStore if unavailable.
+    const tryAdd = (persistent: boolean): boolean => {
       try {
-        const rmQuery: asset.AssetMap = new Map();
-        rmQuery.set(asset.Tag.ALIAS, alias);
-        asset.removeSync(rmQuery);
-      } catch (_e2) {
-        // Ignore
-      }
-      try {
-        const attr2: asset.AssetMap = new Map();
-        attr2.set(asset.Tag.ALIAS, alias);
-        attr2.set(asset.Tag.SECRET, strToBytes(password));
-        attr2.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
-        asset.addSync(attr2);
+        const attr: asset.AssetMap = new Map();
+        attr.set(asset.Tag.ALIAS, alias);
+        attr.set(asset.Tag.SECRET, strToBytes(password));
+        attr.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
+        attr.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
+        if (persistent) {
+          attr.set(asset.Tag.IS_PERSISTENT, true);
+        }
+        asset.addSync(attr);
         return true;
-      } catch (_e3) {
-        return false;
+      } catch (_e) {
+        try {
+          const rmQuery: asset.AssetMap = new Map();
+          rmQuery.set(asset.Tag.ALIAS, alias);
+          asset.removeSync(rmQuery);
+        } catch (_e2) {
+          // Ignore
+        }
+        try {
+          const attr2: asset.AssetMap = new Map();
+          attr2.set(asset.Tag.ALIAS, alias);
+          attr2.set(asset.Tag.SECRET, strToBytes(password));
+          attr2.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
+          if (persistent) {
+            attr2.set(asset.Tag.IS_PERSISTENT, true);
+          }
+          asset.addSync(attr2);
+          return true;
+        } catch (_e3) {
+          return false;
+        }
       }
-    }
+    };
+    if (tryAdd(true)) return true;
+    return tryAdd(false);
   }
 
   static loadPassword(host: string, username: string): string {

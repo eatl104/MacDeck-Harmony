@@ -17,6 +17,6 @@
 #define FREERDP_VENDOR_STRING "FreeRDP"
 #define FREERDP_PRODUCT_STRING "FreeRDP"
 
-#define FREERDP_PROXY_PLUGINDIR "/tmp/rdp_build/freerdp_build/server/proxy/plugins"
+#define FREERDP_PROXY_PLUGINDIR "/tmp/macdeck_rdp_build/freerdp_build/server/proxy/plugins"
 
 #endif /* FREERDP_BUILD_CONFIG_H */

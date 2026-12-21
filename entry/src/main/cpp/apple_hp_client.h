@@ -78,8 +78,20 @@ public:
     // Push UTF-8 text to Mac NSPasteboard via Apple 0x1f HandleViewerClipboardSend
     bool send_clipboard_utf8(const std::string& text);
 
+    // Push image bytes from local fd to Mac NSPasteboard via Apple 0x1f (PNG/JPEG/TIFF)
+    bool send_clipboard_image_fd(int local_fd);
+
     // Latest clipboard text pushed by Mac (via 0x1f or 0x03 ServerCutText)
     std::string get_server_clipboard() const;
+
+    // Latest clipboard image pushed by Mac (via 0x1f)
+    struct ClipboardImageInfo {
+        size_t size = 0;
+        std::string ext;
+        uint32_t rev = 0;
+    };
+    ClipboardImageInfo get_server_clipboard_image_info() const;
+    bool save_server_clipboard_image_fd(int local_fd) const;
 
     // Async click helper (left=1, right=2, double-left=3) — non-blocking on caller thread
     void send_click_normalized(float nx, float ny, int button);
@@ -161,6 +173,9 @@ private:
 
     mutable std::mutex clip_mu_;
     std::string server_clipboard_;
+    std::vector<uint8_t> server_clipboard_image_;
+    std::string server_clipboard_image_ext_;
+    uint32_t server_clipboard_image_rev_ = 0;
 
     std::thread main_thread_;
     std::thread tx_thread_;

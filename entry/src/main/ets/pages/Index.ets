@@ -1,12 +1,15 @@
-import macshare, { SessionStats, SshStatus } from 'libmacshare.so';
+import macshare, { AliveSessions, ClipboardImageInfo, SessionStats, SftpEntry, SftpStatus, SshStatus } from 'libmacshare.so';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { mdns } from '@kit.NetworkKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import { SecureVault } from '../utils/SecureVault';
 import { VoiceInputController } from '../utils/VoiceInput';
+import { MacFileClient, MacInboxItem } from '../utils/MacFileClient';
+import { IncomingShareItem } from '../entryability/EntryAbility';
 
 interface QuickKey {
   label: string;
@@ -236,6 +239,54 @@ struct Index {
   @State formPassword: string = '';
   @State formUseVirtual: boolean = true;
   @State activeSessionKind: 'mac' | 'rdp' = 'mac';
+  @State showSwitcher: boolean = false;
+  @State bgMacAlive: boolean = false;
+  @State bgRdpAlive: boolean = false;
+  @State bgSshAlive: boolean = false;
+  @State activeMacHostKey: string = '';
+
+  // In-session SFTP file transfer modal state
+  @State showFileModal: boolean = false;
+  @State sftpConnected: boolean = false;
+  @State sftpBusy: boolean = false;
+  @State sftpStateText: string = '';
+  @State sftpErrorText: string = '';
+  @State sftpHostLabel: string = '';
+  @State sftpPath: string = '';
+  @State sftpHomePath: string = '';
+  @State sftpEntries: SftpEntry[] = [];
+  @State sftpTransferOp: string = '';
+  @State sftpTransferName: string = '';
+  @State sftpTransferred: number = 0;
+  @State sftpTotal: number = 0;
+  @State showNewFolderInput: boolean = false;
+  @State newFolderName: string = '';
+  @State macClipImgSize: number = 0;
+  @State macClipImgExt: string = '';
+  @State rdpShareEntries: SftpEntry[] = [];
+  @State rdpShareMode: boolean = false;
+  @State macFsMode: boolean = false;
+  @State macFsOnline: boolean = false;
+  @State macFsToken: string = '';
+  @State macFsNeedToken: boolean = false;
+  @State macFsPath: string = '';
+  @State macFsEntries: SftpEntry[] = [];
+  @State macFsBusy: boolean = false;
+  @State macFsError: string = '';
+  @State pendingInboxItems: MacInboxItem[] = [];
+  @State inboxDownloadingId: string = '';
+  @State inboxBatchLabel: string = '';
+  @State inboxDlReceived: number = 0;
+  @State inboxDlTotal: number = 0;
+  @State shareUploadStatus: string = '';
+  @StorageProp('pendingShareSeq') @Watch('onIncomingShareChanged') incomingShareSeq: number = 0;
+  private lastHandledShareSeq: number = 0;
+  private inboxPollTimer: number = -1;
+  private sftpPollTimer: number = -1;
+  private sftpLastRevision: number = 0;
+  private sftpConnectedKey: string = '';
+  private lastSshProfile: SshHostProfile | null = null;
+  private lastSshPassword: string = '';
 
   // SSH terminal session state
   @State sshActive: boolean = false;
@@ -289,6 +340,7 @@ struct Index {
   private activeSshHostKey: string = '';
   private pref: preferences.Preferences | null = null;
   private voiceInput: VoiceInputController = new VoiceInputController();
+  private voiceTempMuted: boolean = false;
   private sshScroller: Scroller = new Scroller();
   private sshPollTimer: number = -1;
   private mdnsSvc: mdns.DiscoveryService | null = null;
@@ -298,6 +350,13 @@ struct Index {
   private repeatDelayTimer: number = -1;
   private repeatIntervalTimer: number = -1;
   private shouldAutoReconnect: boolean = false;
+  private pageVisible: boolean = true;
+  private reconnectTimer: number = -1;
+  private reconnectAttempts: number = 0;
+  private readonly maxReconnectAttempts: number = 3;
+  private isAutoReconnecting: boolean = false;
+  private lastRdpProfile: RdpHostProfile | null = null;
+  private lastRdpPassword: string = '';
   private lastBackPressMs: number = 0;
   private lastDecodedFrames: number = 0;
   private lastPollTime: number = 0;
@@ -351,28 +410,84 @@ struct Index {
   aboutToAppear(): void {
     this.loadPreferences();
     this.registerImeHeightListener();
+    this.processPendingIncomingShares();
   }
 
   onPageShow(): void {
-    if (this.shouldAutoReconnect && !this.connected && this.host.trim() && this.username.trim()) {
-      this.showToast('回到前台，正在自动重连...');
-      this.doConnect();
+    this.pageVisible = true;
+    this.processPendingIncomingShares();
+    if (this.shouldAutoReconnect && !this.connected) {
+      const canMac = this.activeSessionKind !== 'rdp' && !!this.host.trim() && !!this.username.trim();
+      const canRdp = this.activeSessionKind === 'rdp' && this.lastRdpProfile !== null;
+      if (canMac || canRdp) {
+        this.reconnectAttempts = 0;
+        this.showToast('回到前台，正在自动重连...');
+        this.scheduleAutoReconnect(350);
+      }
     }
   }
 
+  onPageHide(): void {
+    this.pageVisible = false;
+    this.clearReconnectTimer();
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== -1) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = -1;
+    }
+  }
+
+  private scheduleAutoReconnect(delayMs: number): void {
+    this.clearReconnectTimer();
+    if (!this.shouldAutoReconnect || this.connected || !this.pageVisible) {
+      return;
+    }
+    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+      this.isAutoReconnecting = false;
+      return;
+    }
+    this.reconnectAttempts++;
+    this.isAutoReconnecting = true;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = -1;
+      if (!this.shouldAutoReconnect || this.connected || !this.pageVisible) {
+        return;
+      }
+      if (this.activeSessionKind === 'rdp' && this.lastRdpProfile) {
+        this.doRdpConnect(this.lastRdpProfile, this.lastRdpPassword, true);
+      } else if (this.host.trim() && this.username.trim()) {
+        this.doConnect(true);
+      }
+    }, delayMs);
+  }
+
   aboutToDisappear(): void {
+    this.clearReconnectTimer();
     this.clearLongPressTimer();
     this.stopKeyRepeat();
     this.stopLanScan();
     this.clearToastTimer();
     this.stopPolling();
     this.stopSshPolling();
+    this.stopSftpPolling();
+    this.stopInboxPolling();
     this.voiceInput.release();
+    macshare.sftpDisconnect();
     macshare.sshDisconnect();
     macshare.disconnect();
   }
 
   onBackPress(): boolean {
+    if (this.showFileModal) {
+      this.closeFileModal();
+      return true;
+    }
+    if (this.showSwitcher) {
+      this.showSwitcher = false;
+      return true;
+    }
     if (this.showHostModal) {
       this.showHostModal = false;
       return true;
@@ -392,8 +507,7 @@ struct Index {
       return true;
     }
     if (this.connected && (this.showVoiceBar || this.showQuickTypeBar)) {
-      this.voiceInput.cancel();
-      this.showVoiceBar = false;
+      this.cancelVoiceInput();
       this.showQuickTypeBar = false;
       return true;
     }
@@ -604,7 +718,7 @@ struct Index {
   }
 
   private savePreferences(): void {
-    if (this.host.trim() && this.username.trim()) {
+    if (this.host.trim() && this.username.trim() && this.password.length > 0) {
       this.saveHostPassword(this.host, this.username, this.password);
     }
     if (!this.pref) return;
@@ -776,12 +890,21 @@ struct Index {
     this.doRdpConnect(item, pw);
   }
 
-  private doRdpConnect(item: RdpHostProfile, password: string): void {
+  private doRdpConnect(item: RdpHostProfile, password: string, isAutoRetry: boolean = false): void {
+    this.clearReconnectTimer();
+    if (!isAutoRetry) {
+      this.reconnectAttempts = 0;
+      this.isAutoReconnecting = false;
+    }
     this.stopLanScan();
     if (this.screenW > 0 && this.screenH > 0) {
       this.videoAspect = this.screenW / this.screenH;
     }
     this.activeSessionKind = 'rdp';
+    this.sshActive = false;
+    this.showSwitcher = false;
+    this.lastRdpProfile = item;
+    this.lastRdpPassword = password;
     this.activeRdpHostKey = `${item.username.trim()}@${item.host.trim()}:${item.port}`;
     const ok = macshare.connectRdp(
       item.host.trim(),
@@ -795,7 +918,7 @@ struct Index {
     );
     if (ok) {
       this.connected = true;
-      this.shouldAutoReconnect = false;
+      this.shouldAutoReconnect = true;
       this.showPanel = false;
       this.zoomScale = 1.0;
       this.panX = 0;
@@ -1163,6 +1286,8 @@ struct Index {
     this.stopLanScan();
     this.stopSshPolling();
     this.activeSshHostKey = `${item.username.trim()}@${item.host.trim()}:${item.port}`;
+    this.lastSshProfile = item;
+    this.lastSshPassword = password;
     this.sshTitle = `${item.username}@${item.host}:${item.port}`;
     this.sshStateText = '正在连接...';
     this.sshOutput = `正在连接 ${item.username}@${item.host}:${item.port} ...\n`;
@@ -1788,6 +1913,12 @@ struct Index {
     this.lastPollTime = Date.now();
     this.pollTimer = setInterval(() => {
       const st: SessionStats = macshare.getStats();
+      this.refreshAliveSessions();
+      if (this.activeSessionKind === 'mac') {
+        const imgInfo: ClipboardImageInfo = macshare.getServerClipboardImageInfo();
+        if (this.macClipImgSize !== imgInfo.size) this.macClipImgSize = imgInfo.size;
+        if (this.macClipImgExt !== imgInfo.ext) this.macClipImgExt = imgInfo.ext;
+      }
       const now = Date.now();
       const dt = (now - this.lastPollTime) / 1000.0;
       if (dt >= 0.8) {
@@ -1806,6 +1937,10 @@ struct Index {
         : (st.payloadType === 123 || st.payloadType === 126) ? 'H.264'
         : '';
       if (st.state === 'Streaming 4:2:0' || st.state === 'Streaming RDP') {
+        if (this.isAutoReconnecting || this.reconnectAttempts > 0) {
+          this.reconnectAttempts = 0;
+          this.isAutoReconnecting = false;
+        }
         const gapPart = st.packetGaps > 0 ? ` · 丢${st.packetGaps}` : '';
         this.statsText = `${ptName} ${st.canvasW}×${st.canvasH} · ${this.fps}fps${gapPart}`;
       } else {
@@ -1814,7 +1949,11 @@ struct Index {
       }
 
       if (!st.running && this.connected) {
-        if (st.state === 'AuthFailed') {
+        const isAuthOrCertErr = st.state === 'AuthFailed'
+          || (!!st.lastError && (st.lastError.indexOf('密码') >= 0
+            || st.lastError.indexOf('认证') >= 0
+            || st.lastError.indexOf('证书') >= 0));
+        if (isAuthOrCertErr) {
           this.shouldAutoReconnect = false;
         }
         this.stopPolling();
@@ -1824,8 +1963,15 @@ struct Index {
         this.showTopBar = true;
         this.showKeyboardBar = false;
         this.fps = 0;
-        if (st.lastError) {
-          this.showToast(st.lastError, 4500);
+        if (this.shouldAutoReconnect && this.pageVisible && this.reconnectAttempts < this.maxReconnectAttempts) {
+          const nextTry = this.reconnectAttempts + 1;
+          this.showToast(`网络未就绪，1.5 秒后自动重试 (${nextTry}/${this.maxReconnectAttempts})...`, 2000);
+          this.scheduleAutoReconnect(1500);
+        } else {
+          this.isAutoReconnecting = false;
+          if (st.lastError) {
+            this.showToast(st.lastError, 4500);
+          }
         }
       }
     }, 500);
@@ -1838,7 +1984,12 @@ struct Index {
     }
   }
 
-  private doConnect(): void {
+  private doConnect(isAutoRetry: boolean = false): void {
+    this.clearReconnectTimer();
+    if (!isAutoRetry) {
+      this.reconnectAttempts = 0;
+      this.isAutoReconnecting = false;
+    }
     if (!this.host.trim() || !this.username.trim()) {
       this.statsText = '请先填写 Mac 局域网 IP 和用户名';
       return;
@@ -1851,6 +2002,9 @@ struct Index {
     }
     this.audioMuted = this.defaultMuted;
     this.activeSessionKind = 'mac';
+    this.sshActive = false;
+    this.showSwitcher = false;
+    this.activeMacHostKey = `${this.username.trim()}@${this.host.trim()}`;
     macshare.setAudioMuted(this.audioMuted);
     const ok = macshare.connect(
       this.host.trim(),
@@ -1870,6 +2024,7 @@ struct Index {
       this.panX = 0;
       this.panY = 0;
       this.startPolling();
+      this.startInboxPolling();
       if (this.enableAudio && this.audioMuted) {
         this.showToast('已默认静音，点顶部 🔇 可开启声音');
       }
@@ -1878,14 +2033,982 @@ struct Index {
     }
   }
 
+  private refreshAliveSessions(): void {
+    try {
+      const alive: AliveSessions = macshare.getAliveSessions();
+      if (this.bgMacAlive !== alive.mac) this.bgMacAlive = alive.mac;
+      if (this.bgRdpAlive !== alive.rdp) this.bgRdpAlive = alive.rdp;
+      if (this.bgSshAlive !== alive.ssh) this.bgSshAlive = alive.ssh;
+    } catch (_e) {
+      // Ignore
+    }
+  }
+
+  private aliveSessionCount(): number {
+    return (this.bgMacAlive ? 1 : 0) + (this.bgRdpAlive ? 1 : 0) + (this.bgSshAlive ? 1 : 0);
+  }
+
+  private openSwitcher(): void {
+    this.triggerHaptic();
+    this.refreshAliveSessions();
+    this.showPanel = false;
+    this.showFileModal = false;
+    this.showSwitcher = !this.showSwitcher;
+  }
+
+  private formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  private joinRemotePath(dir: string, name: string): string {
+    if (!dir || dir === '/') return `/${name}`;
+    return dir.endsWith('/') ? `${dir}${name}` : `${dir}/${name}`;
+  }
+
+  private parentRemotePath(dir: string): string {
+    if (!dir || dir === '/') return '/';
+    const trimmed = dir.endsWith('/') ? dir.substring(0, dir.length - 1) : dir;
+    const idx = trimmed.lastIndexOf('/');
+    if (idx <= 0) return '/';
+    return trimmed.substring(0, idx);
+  }
+
+  private stopSftpPolling(): void {
+    if (this.sftpPollTimer !== -1) {
+      clearInterval(this.sftpPollTimer);
+      this.sftpPollTimer = -1;
+    }
+  }
+
+  private startSftpPolling(): void {
+    this.stopSftpPolling();
+    let prevOp = '';
+    let prevName = '';
+    this.sftpPollTimer = setInterval(() => {
+      const st: SftpStatus = macshare.sftpGetStatus();
+      this.sftpConnected = st.connected;
+      this.sftpBusy = st.busy;
+      this.sftpStateText = st.state;
+      this.sftpErrorText = st.lastError;
+      if (st.currentPath) this.sftpPath = st.currentPath;
+      if (st.homePath) this.sftpHomePath = st.homePath;
+      if (st.revision !== this.sftpLastRevision) {
+        this.sftpLastRevision = st.revision;
+        this.sftpEntries = st.entries;
+      }
+      if (prevOp && !st.transferOp && !st.lastError) {
+        this.showToast(prevOp === 'upload' ? `上传完成: ${prevName}` : `下载完成: ${prevName}`);
+      }
+      prevOp = st.transferOp;
+      prevName = st.transferName;
+      this.sftpTransferOp = st.transferOp;
+      this.sftpTransferName = st.transferName;
+      this.sftpTransferred = st.transferredBytes;
+      this.sftpTotal = st.totalBytes;
+      if (!st.running && !st.connected) {
+        this.stopSftpPolling();
+      }
+    }, 300);
+  }
+
+  private getRdpShareDir(): string {
+    const ctx = this.getAbilityContext();
+    const base = ctx ? ctx.filesDir : '/data/storage/el2/base/files';
+    const dir = `${base}/rdp_share`;
+    try {
+      if (!fileIo.accessSync(dir)) {
+        fileIo.mkdirSync(dir);
+      }
+    } catch (_e) {
+      try {
+        fileIo.mkdirSync(dir);
+      } catch (_e2) {}
+    }
+    return dir;
+  }
+
+  private refreshRdpShareList(): void {
+    const dir = this.getRdpShareDir();
+    const out: SftpEntry[] = [];
+    try {
+      const names: Array<string> = fileIo.listFileSync(dir);
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        if (!name || name === '.' || name === '..') continue;
+        try {
+          const st = fileIo.statSync(`${dir}/${name}`);
+          out.push({
+            name: name,
+            isDir: st.isDirectory(),
+            size: st.size,
+            mtime: st.mtime
+          });
+        } catch (_e) {
+          out.push({ name: name, isDir: false, size: 0, mtime: 0 });
+        }
+      }
+    } catch (_e) {}
+    out.sort((a: SftpEntry, b: SftpEntry) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+    this.rdpShareEntries = out;
+  }
+
+  private async pickAndAddToRdpShare(): Promise<void> {
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      const uris: Array<string> = await docPicker.select(opts);
+      if (!uris || uris.length === 0) return;
+      const uri = uris[0];
+      let decoded = uri;
+      try {
+        decoded = decodeURIComponent(uri);
+      } catch (_e) {}
+      const slashIdx = decoded.lastIndexOf('/');
+      const fname = (slashIdx >= 0 && slashIdx + 1 < decoded.length)
+        ? decoded.substring(slashIdx + 1)
+        : `file_${Date.now()}`;
+      const dstPath = `${this.getRdpShareDir()}/${fname}`;
+      const src = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      const dst = fileIo.openSync(dstPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      const buf = new ArrayBuffer(65536);
+      let offset = 0;
+      while (true) {
+        const n = fileIo.readSync(src.fd, buf, { offset: offset });
+        if (n <= 0) break;
+        fileIo.writeSync(dst.fd, buf, { length: n });
+        offset += n;
+      }
+      fileIo.closeSync(src);
+      fileIo.closeSync(dst);
+      this.refreshRdpShareList();
+      this.showToast(`已放入共享盘: ${fname}（Windows 打开 \\\\tsclient\\MacDeck 可见）`, 3500);
+    } catch (_e) {
+      this.showToast('放入共享盘取消或失败');
+    }
+  }
+
+  private async saveFromRdpShare(entry: SftpEntry): Promise<void> {
+    if (entry.isDir) return;
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = [entry.name];
+      const uris: Array<string> = await docPicker.save(saveOpts);
+      if (!uris || uris.length === 0) return;
+      const srcPath = `${this.getRdpShareDir()}/${entry.name}`;
+      const src = fileIo.openSync(srcPath, fileIo.OpenMode.READ_ONLY);
+      const dst = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      const buf = new ArrayBuffer(65536);
+      let offset = 0;
+      while (true) {
+        const n = fileIo.readSync(src.fd, buf, { offset: offset });
+        if (n <= 0) break;
+        fileIo.writeSync(dst.fd, buf, { length: n });
+        offset += n;
+      }
+      fileIo.closeSync(src);
+      fileIo.closeSync(dst);
+      this.showToast(`已保存到手机: ${entry.name}`);
+    } catch (_e) {
+      this.showToast('保存文件取消或失败');
+    }
+  }
+
+  private deleteFromRdpShare(entry: SftpEntry): void {
+    const p = `${this.getRdpShareDir()}/${entry.name}`;
+    try {
+      if (entry.isDir) {
+        fileIo.rmdirSync(p);
+      } else {
+        fileIo.unlinkSync(p);
+      }
+      this.refreshRdpShareList();
+    } catch (_e) {
+      this.showToast('删除失败（文件夹需为空）');
+    }
+  }
+
+  private stopInboxPolling(): void {
+    if (this.inboxPollTimer !== -1) {
+      clearInterval(this.inboxPollTimer);
+      this.inboxPollTimer = -1;
+    }
+  }
+
+  private startInboxPolling(): void {
+    this.stopInboxPolling();
+    this.inboxPollTimer = setInterval(() => {
+      if (!this.connected || this.activeSessionKind !== 'mac' || !this.host.trim()) return;
+      const tok = SecureVault.loadPassword(this.host.trim(), '__macfs_token__');
+      if (!tok) return;
+      MacFileClient.pollInbox(this.host.trim(), tok).then((items: MacInboxItem[]) => {
+        if (items.length !== this.pendingInboxItems.length ||
+            (items.length > 0 && this.pendingInboxItems.length > 0 && items[0].id !== this.pendingInboxItems[0].id)) {
+          this.pendingInboxItems = items;
+        }
+      });
+    }, 3000);
+  }
+
+  private async saveInboxItem(item: MacInboxItem): Promise<void> {
+    if (this.inboxDownloadingId) return;
+    const h = this.host.trim();
+    const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
+    if (!h || !tok) return;
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = [item.name];
+      const uris: Array<string> = await docPicker.save(saveOpts);
+      if (!uris || uris.length === 0) return;
+
+      const dst = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      this.inboxDownloadingId = item.id;
+      this.inboxDlReceived = 0;
+      this.inboxDlTotal = item.size;
+      let lastUiMs = 0;
+      const dl = await MacFileClient.downloadToFd(h, tok, item.relPath, dst.fd, (recv: number, tot: number) => {
+        const now = Date.now();
+        if (now - lastUiMs >= 150 || recv >= tot) {
+          lastUiMs = now;
+          this.inboxDlReceived = recv;
+          if (tot > 0) this.inboxDlTotal = tot;
+        }
+      });
+      fileIo.closeSync(dst);
+      this.inboxDownloadingId = '';
+      if (!dl.ok) {
+        this.showToast(dl.error || '下载失败', 3500);
+        return;
+      }
+      await MacFileClient.ackInbox(h, tok, item.id);
+      this.pendingInboxItems = this.pendingInboxItems.filter((x: MacInboxItem) => x.id !== item.id);
+      this.showToast(`已保存到手机: ${item.name}`);
+    } catch (_e) {
+      this.inboxDownloadingId = '';
+      this.showToast('保存取消或写入失败');
+    }
+  }
+
+  private onIncomingShareChanged(): void {
+    this.processPendingIncomingShares();
+  }
+
+  private async processPendingIncomingShares(): Promise<void> {
+    if (this.incomingShareSeq <= this.lastHandledShareSeq) return;
+    const raw = AppStorage.get<string>('pendingShareItems') || '';
+    if (!raw) return;
+    this.lastHandledShareSeq = this.incomingShareSeq;
+    AppStorage.setOrCreate('pendingShareItems', '');
+
+    let items: IncomingShareItem[] = [];
+    try {
+      const parsed = JSON.parse(raw) as IncomingShareItem[];
+      if (Array.isArray(parsed)) items = parsed;
+    } catch (_e) {
+      return;
+    }
+    if (items.length === 0) return;
+
+    // Decide target: Mac HTTPS file server first (using active or most recent Mac host), else RDP shared drive
+    let targetHost = this.host.trim();
+    if (!targetHost && this.recentHosts.length > 0) {
+      targetHost = this.recentHosts[0].host.trim();
+    }
+    const macTok = targetHost ? SecureVault.loadPassword(targetHost, '__macfs_token__') : '';
+
+    if (targetHost && macTok) {
+      let okCount = 0;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        let fname = it.title.trim();
+        if (!fname) {
+          let decoded = it.uri;
+          try { decoded = decodeURIComponent(it.uri); } catch (_e) {}
+          const idx = decoded.lastIndexOf('/');
+          fname = (idx >= 0 && idx + 1 < decoded.length) ? decoded.substring(idx + 1) : `share_${Date.now()}_${i}`;
+        }
+        this.shareUploadStatus = `正在回传到 Mac (${i + 1}/${items.length}): ${fname}`;
+        try {
+          const src = fileIo.openSync(it.uri, fileIo.OpenMode.READ_ONLY);
+          const st = fileIo.statSync(src.fd);
+          const buf = new ArrayBuffer(st.size);
+          if (st.size > 0) fileIo.readSync(src.fd, buf);
+          fileIo.closeSync(src);
+          const res = await MacFileClient.uploadBytes(targetHost, macTok, fname, buf);
+          if (res.ok) okCount++;
+        } catch (_e) {}
+      }
+      this.shareUploadStatus = '';
+      if (okCount > 0) {
+        this.showToast(`已回传 ${okCount}/${items.length} 个文件到 Mac (~/MacDeckShare)`, 4000);
+        if (this.showFileModal && this.macFsMode) {
+          this.loadMacFsDir(this.macFsPath);
+        }
+      } else {
+        this.showToast('回传 Mac 失败，请确认 Mac 安全文件服务在线', 4000);
+      }
+      return;
+    }
+
+    // Fallback: if connected to Windows RDP, drop directly into RDP shared drive
+    if (this.connected && this.activeSessionKind === 'rdp') {
+      let okCount = 0;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        let fname = it.title.trim();
+        if (!fname) {
+          let decoded = it.uri;
+          try { decoded = decodeURIComponent(it.uri); } catch (_e) {}
+          const idx = decoded.lastIndexOf('/');
+          fname = (idx >= 0 && idx + 1 < decoded.length) ? decoded.substring(idx + 1) : `share_${Date.now()}_${i}`;
+        }
+        try {
+          const dstPath = `${this.getRdpShareDir()}/${fname}`;
+          const src = fileIo.openSync(it.uri, fileIo.OpenMode.READ_ONLY);
+          const dst = fileIo.openSync(dstPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+          const buf = new ArrayBuffer(65536);
+          let off = 0;
+          while (true) {
+            const n = fileIo.readSync(src.fd, buf, { offset: off });
+            if (n <= 0) break;
+            fileIo.writeSync(dst.fd, buf, { length: n });
+            off += n;
+          }
+          fileIo.closeSync(src);
+          fileIo.closeSync(dst);
+          okCount++;
+        } catch (_e) {}
+      }
+      this.refreshRdpShareList();
+      this.showToast(`已放入 Windows 共享盘 ${okCount}/${items.length} 个文件`, 3500);
+      return;
+    }
+
+    this.showToast('请先连上 Mac 并在「文件」面板配对一次 Token，即可从系统分享一键回传', 4500);
+  }
+
+  private totalInboxBytes(): number {
+    let sum = 0;
+    for (let i = 0; i < this.pendingInboxItems.length; i++) {
+      sum += this.pendingInboxItems[i].size;
+    }
+    return sum;
+  }
+
+  private async saveAllInboxItems(): Promise<void> {
+    if (this.inboxDownloadingId || this.pendingInboxItems.length === 0) return;
+    const h = this.host.trim();
+    const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
+    if (!h || !tok) return;
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+
+    const batch = this.pendingInboxItems.slice();
+    const names: string[] = [];
+    for (let i = 0; i < batch.length; i++) {
+      names.push(batch[i].name);
+    }
+
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = names;
+      const uris: Array<string> = await docPicker.save(saveOpts);
+      if (!uris || uris.length === 0) return;
+
+      let okCount = 0;
+      const count = Math.min(batch.length, uris.length);
+      for (let i = 0; i < count; i++) {
+        const item = batch[i];
+        this.inboxDownloadingId = item.id;
+        this.inboxBatchLabel = `${i + 1}/${count}`;
+        this.inboxDlReceived = 0;
+        this.inboxDlTotal = item.size;
+        let lastUiMs = 0;
+        try {
+          const dst = fileIo.openSync(uris[i], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+          const dl = await MacFileClient.downloadToFd(h, tok, item.relPath, dst.fd, (recv: number, tot: number) => {
+            const now = Date.now();
+            if (now - lastUiMs >= 150 || recv >= tot) {
+              lastUiMs = now;
+              this.inboxDlReceived = recv;
+              if (tot > 0) this.inboxDlTotal = tot;
+            }
+          });
+          fileIo.closeSync(dst);
+          if (dl.ok) {
+            okCount++;
+            await MacFileClient.ackInbox(h, tok, item.id);
+            this.pendingInboxItems = this.pendingInboxItems.filter((x: MacInboxItem) => x.id !== item.id);
+          }
+        } catch (_e) {}
+      }
+      this.inboxDownloadingId = '';
+      this.inboxBatchLabel = '';
+      this.showToast(`批量保存完成: ${okCount}/${count} 个文件`, 3500);
+    } catch (_e) {
+      this.inboxDownloadingId = '';
+      this.inboxBatchLabel = '';
+      this.showToast('批量保存取消或失败');
+    }
+  }
+
+  private async dismissAllInboxItems(): Promise<void> {
+    if (this.inboxDownloadingId) return;
+    const h = this.host.trim();
+    const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
+    const batch = this.pendingInboxItems.slice();
+    this.pendingInboxItems = [];
+    if (h && tok) {
+      for (let i = 0; i < batch.length; i++) {
+        await MacFileClient.ackInbox(h, tok, batch[i].id);
+      }
+    }
+  }
+
+  private async dismissInboxItem(item: MacInboxItem): Promise<void> {
+    const h = this.host.trim();
+    const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
+    this.pendingInboxItems = this.pendingInboxItems.filter((x: MacInboxItem) => x.id !== item.id);
+    if (h && tok) {
+      await MacFileClient.ackInbox(h, tok, item.id);
+    }
+  }
+
+  private async loadMacFsDir(relPath: string): Promise<void> {
+    const h = this.host.trim();
+    const tok = this.macFsToken.trim();
+    if (!h || !tok) {
+      this.macFsNeedToken = true;
+      return;
+    }
+    this.macFsBusy = true;
+    this.macFsError = '';
+    const res = await MacFileClient.listDir(h, tok, relPath);
+    this.macFsBusy = false;
+    if (res.ok) {
+      this.macFsOnline = true;
+      this.macFsNeedToken = false;
+      this.macFsPath = res.path;
+      this.macFsEntries = res.entries;
+      SecureVault.savePassword(h, '__macfs_token__', tok);
+      this.startInboxPolling();
+    } else if (res.statusCode === 401) {
+      this.macFsOnline = true;
+      this.macFsNeedToken = true;
+      this.macFsError = '访问口令错误，请核对 Mac 端生成的 Token';
+    } else {
+      this.macFsError = res.error;
+    }
+  }
+
+  private async pickAndUploadMacFs(): Promise<void> {
+    if (this.macFsBusy) return;
+    const h = this.host.trim();
+    const tok = this.macFsToken.trim();
+    const ctx = this.getAbilityContext();
+    if (!ctx || !h || !tok) return;
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      const uris: Array<string> = await docPicker.select(opts);
+      if (!uris || uris.length === 0) return;
+      const uri = uris[0];
+      let decoded = uri;
+      try { decoded = decodeURIComponent(uri); } catch (_e) {}
+      const slashIdx = decoded.lastIndexOf('/');
+      const fname = (slashIdx >= 0 && slashIdx + 1 < decoded.length)
+        ? decoded.substring(slashIdx + 1)
+        : `upload_${Date.now()}`;
+      const src = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      const st = fileIo.statSync(src.fd);
+      const buf = new ArrayBuffer(st.size);
+      if (st.size > 0) {
+        fileIo.readSync(src.fd, buf);
+      }
+      fileIo.closeSync(src);
+
+      this.macFsBusy = true;
+      this.showToast(`正在加密上传: ${fname}...`, 2000);
+      const rel = this.macFsPath ? `${this.macFsPath}/${fname}` : fname;
+      const res = await MacFileClient.uploadBytes(h, tok, rel, buf);
+      this.macFsBusy = false;
+      if (res.ok) {
+        this.showToast(`上传完成: ${fname}`);
+        await this.loadMacFsDir(this.macFsPath);
+      } else {
+        this.showToast(res.error || '上传失败');
+      }
+    } catch (_e) {
+      this.macFsBusy = false;
+      this.showToast('选择文件取消或读取失败');
+    }
+  }
+
+  private async pickAndDownloadMacFs(entry: SftpEntry): Promise<void> {
+    if (this.macFsBusy || entry.isDir) return;
+    const h = this.host.trim();
+    const tok = this.macFsToken.trim();
+    const ctx = this.getAbilityContext();
+    if (!ctx || !h || !tok) return;
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = [entry.name];
+      const uris: Array<string> = await docPicker.save(saveOpts);
+      if (!uris || uris.length === 0) return;
+      const dst = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      this.macFsBusy = true;
+      this.showToast(`正在流式下载: ${entry.name}...`, 2500);
+      const rel = this.macFsPath ? `${this.macFsPath}/${entry.name}` : entry.name;
+      const dl = await MacFileClient.downloadToFd(h, tok, rel, dst.fd);
+      fileIo.closeSync(dst);
+      this.macFsBusy = false;
+      if (!dl.ok) {
+        this.showToast(dl.error || '下载失败', 3500);
+        return;
+      }
+      this.showToast(`下载完成: ${entry.name}`);
+    } catch (_e) {
+      this.macFsBusy = false;
+      this.showToast('保存取消或写入失败');
+    }
+  }
+
+  private async deleteMacFsEntry(entry: SftpEntry): Promise<void> {
+    if (this.macFsBusy) return;
+    const rel = this.macFsPath ? `${this.macFsPath}/${entry.name}` : entry.name;
+    this.macFsBusy = true;
+    const res = await MacFileClient.remove(this.host.trim(), this.macFsToken.trim(), rel);
+    this.macFsBusy = false;
+    if (res.ok) {
+      await this.loadMacFsDir(this.macFsPath);
+    } else {
+      this.showToast(res.error || '删除失败');
+    }
+  }
+
+  private async createMacFsFolder(): Promise<void> {
+    const name = this.newFolderName.trim();
+    if (!name || this.macFsBusy) return;
+    const rel = this.macFsPath ? `${this.macFsPath}/${name}` : name;
+    this.macFsBusy = true;
+    const res = await MacFileClient.mkdir(this.host.trim(), this.macFsToken.trim(), rel);
+    this.macFsBusy = false;
+    this.newFolderName = '';
+    this.showNewFolderInput = false;
+    if (res.ok) {
+      await this.loadMacFsDir(this.macFsPath);
+    } else {
+      this.showToast(res.error || '创建失败');
+    }
+  }
+
+  private openMacSftpFallback(): void {
+    this.macFsMode = false;
+    const targetHost = this.host.trim();
+    const targetUser = this.username.trim();
+    const targetPass = this.password;
+    this.sftpHostLabel = `${targetUser}@${targetHost}:22`;
+    this.sftpConnectedKey = `${targetUser}@${targetHost}:22`;
+    this.sftpLastRevision = 0;
+    this.sftpEntries = [];
+    this.sftpPath = '';
+    this.sftpHomePath = '';
+    this.sftpErrorText = '';
+    this.sftpStateText = '正在连接 SFTP...';
+    this.sftpConnected = false;
+    this.sftpBusy = true;
+    macshare.sftpConnect(targetHost, 22, targetUser, targetPass);
+    this.startSftpPolling();
+  }
+
+  private openFileModal(): void {
+    this.triggerHaptic();
+    this.showSwitcher = false;
+    this.showPanel = false;
+    this.showNewFolderInput = false;
+
+    if (!this.sshActive && this.activeSessionKind === 'rdp' && this.connected) {
+      this.rdpShareMode = true;
+      this.macFsMode = false;
+      this.sftpHostLabel = 'Windows 共享盘 (\\\\tsclient\\MacDeck)';
+      this.refreshRdpShareList();
+      this.showFileModal = true;
+      return;
+    }
+    this.rdpShareMode = false;
+
+    if (!this.sshActive && this.activeSessionKind === 'mac' && this.connected) {
+      this.macFsMode = true;
+      const h = this.host.trim();
+      this.sftpHostLabel = `Mac 安全文件服务 (https://${h}:15910)`;
+      this.macFsToken = SecureVault.loadPassword(h, '__macfs_token__');
+      this.macFsError = '';
+      this.macFsOnline = false;
+      this.macFsNeedToken = !this.macFsToken;
+      this.showFileModal = true;
+      MacFileClient.ping(h).then((ok: boolean) => {
+        this.macFsOnline = ok;
+        if (ok && this.macFsToken) {
+          this.loadMacFsDir(this.macFsPath);
+        }
+      });
+      return;
+    }
+    this.macFsMode = false;
+
+    let targetHost = '';
+    let targetPort = 22;
+    let targetUser = '';
+    let targetPass = '';
+
+    if (this.sshActive && this.lastSshProfile) {
+      targetHost = this.lastSshProfile.host.trim();
+      targetPort = this.lastSshProfile.port;
+      targetUser = this.lastSshProfile.username.trim();
+      targetPass = this.lastSshPassword;
+    } else if (this.activeSessionKind === 'rdp' && this.lastRdpProfile) {
+      targetHost = this.lastRdpProfile.host.trim();
+      targetPort = 22;
+      targetUser = this.lastRdpProfile.username.trim();
+      targetPass = this.lastRdpPassword;
+    } else {
+      targetHost = this.host.trim();
+      targetPort = 22;
+      targetUser = this.username.trim();
+      targetPass = this.password;
+    }
+
+    if (!targetHost || !targetUser) {
+      this.showToast('当前会话缺少主机信息，无法打开文件传输');
+      return;
+    }
+
+    this.sftpHostLabel = `${targetUser}@${targetHost}:${targetPort}`;
+    this.showFileModal = true;
+    const key = `${targetUser}@${targetHost}:${targetPort}`;
+    const curSt: SftpStatus = macshare.sftpGetStatus();
+    if (curSt.connected && this.sftpConnectedKey === key) {
+      this.startSftpPolling();
+      if (this.sftpPath) {
+        macshare.sftpListDir(this.sftpPath);
+      }
+      return;
+    }
+
+    this.sftpConnectedKey = key;
+    this.sftpLastRevision = 0;
+    this.sftpEntries = [];
+    this.sftpPath = '';
+    this.sftpHomePath = '';
+    this.sftpErrorText = '';
+    this.sftpStateText = '正在连接 SFTP...';
+    this.sftpConnected = false;
+    this.sftpBusy = true;
+    macshare.sftpConnect(targetHost, targetPort, targetUser, targetPass);
+    this.startSftpPolling();
+  }
+
+  private closeFileModal(): void {
+    this.showFileModal = false;
+    this.showNewFolderInput = false;
+    if (!this.sftpTransferOp) {
+      this.stopSftpPolling();
+    }
+  }
+
+  private async pickAndUploadFile(): Promise<void> {
+    if (!this.sftpConnected || this.sftpBusy) return;
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      const uris: Array<string> = await docPicker.select(opts);
+      if (!uris || uris.length === 0) return;
+      const uri = uris[0];
+      const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      let fileSize = 0;
+      try {
+        fileSize = fileIo.statSync(file.fd).size;
+      } catch (_e) {
+        fileSize = 0;
+      }
+      let decoded = uri;
+      try {
+        decoded = decodeURIComponent(uri);
+      } catch (_e2) {}
+      const slashIdx = decoded.lastIndexOf('/');
+      const fname = (slashIdx >= 0 && slashIdx + 1 < decoded.length)
+        ? decoded.substring(slashIdx + 1)
+        : `upload_${Date.now()}`;
+      const remotePath = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', fname);
+      const ok = macshare.sftpUploadFd(file.fd, remotePath, fname, fileSize);
+      fileIo.closeSync(file);
+      if (ok) {
+        this.startSftpPolling();
+      } else {
+        this.showToast('启动上传失败');
+      }
+    } catch (_e) {
+      this.showToast('选择文件取消或读取失败');
+    }
+  }
+
+  private async pickAndDownloadFile(entry: SftpEntry): Promise<void> {
+    if (!this.sftpConnected || this.sftpBusy || entry.isDir) return;
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = [entry.name];
+      const uris: Array<string> = await docPicker.save(saveOpts);
+      if (!uris || uris.length === 0) return;
+      const uri = uris[0];
+      const file = fileIo.openSync(uri, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      const remotePath = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', entry.name);
+      const ok = macshare.sftpDownloadFd(remotePath, file.fd, entry.name);
+      fileIo.closeSync(file);
+      if (ok) {
+        this.startSftpPolling();
+      } else {
+        this.showToast('启动下载失败');
+      }
+    } catch (_e) {
+      this.showToast('保存文件取消或写入失败');
+    }
+  }
+
+  private createRemoteFolder(): void {
+    const name = this.newFolderName.trim();
+    if (!name || !this.sftpConnected || this.sftpBusy) return;
+    const target = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', name);
+    macshare.sftpMkdir(target);
+    this.newFolderName = '';
+    this.showNewFolderInput = false;
+  }
+
+  private async pickAndSendMacClipImage(): Promise<void> {
+    if (this.activeSessionKind !== 'mac' || !this.connected) return;
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = ['.png', '.jpg', '.jpeg', '.tiff', '.tif'];
+      const uris: Array<string> = await docPicker.select(opts);
+      if (!uris || uris.length === 0) return;
+      const file = fileIo.openSync(uris[0], fileIo.OpenMode.READ_ONLY);
+      const ok = macshare.sendClipboardImageFd(file.fd);
+      fileIo.closeSync(file);
+      if (ok) {
+        this.showToast('图片已送到 Mac 剪贴板，在 Mac 按 ⌘V 即可粘贴', 3500);
+      } else {
+        this.showToast('推送图片失败（仅支持 12MB 以内 PNG/JPG/TIFF）');
+      }
+    } catch (_e) {
+      this.showToast('选择图片取消或读取失败');
+    }
+  }
+
+  private async saveMacClipImage(): Promise<void> {
+    const info: ClipboardImageInfo = macshare.getServerClipboardImageInfo();
+    this.macClipImgSize = info.size;
+    this.macClipImgExt = info.ext;
+
+    let fallbackBuf: ArrayBuffer | null = null;
+    if (info.size <= 0) {
+      const h = this.host.trim();
+      const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
+      if (h && tok) {
+        fallbackBuf = await MacFileClient.getClipboardImage(h, tok);
+      }
+    }
+
+    if (info.size <= 0 && !fallbackBuf) {
+      this.showToast('Mac 剪贴板里还没有图片（请在 Mac 先截图或 ⌘C 复制图片）', 3000);
+      return;
+    }
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    try {
+      const ext = info.size > 0 ? (info.ext || 'png') : 'png';
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = [`mac_clip_${Date.now()}.${ext}`];
+      const uris: Array<string> = await docPicker.save(saveOpts);
+      if (!uris || uris.length === 0) return;
+      const file = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      let ok = false;
+      let sz = info.size;
+      if (info.size > 0) {
+        ok = macshare.saveServerClipboardImageFd(file.fd);
+      } else if (fallbackBuf) {
+        fileIo.writeSync(file.fd, fallbackBuf);
+        ok = true;
+        sz = fallbackBuf.byteLength;
+      }
+      fileIo.closeSync(file);
+      this.showToast(ok ? `已保存 Mac 图片 (${this.formatBytes(sz)})` : '保存图片失败');
+    } catch (_e) {
+      this.showToast('保存图片取消或写入失败');
+    }
+  }
+
+  private switchToAliveMac(): boolean {
+    if (!macshare.switchSession('mac')) {
+      return false;
+    }
+    this.sshActive = false;
+    this.activeSessionKind = 'mac';
+    this.connected = true;
+    this.shouldAutoReconnect = true;
+    this.showSwitcher = false;
+    this.showPanel = false;
+    this.zoomScale = 1.0;
+    this.panX = 0;
+    this.panY = 0;
+    this.lastDecodedFrames = 0;
+    this.lastPollTime = Date.now();
+    this.startPolling();
+    this.refreshAliveSessions();
+    this.showToast('已秒切到 Mac 屏幕共享', 1600);
+    return true;
+  }
+
+  private switchToAliveRdp(): boolean {
+    if (!macshare.switchSession('rdp')) {
+      return false;
+    }
+    this.sshActive = false;
+    this.activeSessionKind = 'rdp';
+    this.connected = true;
+    this.shouldAutoReconnect = true;
+    this.showSwitcher = false;
+    this.showPanel = false;
+    this.zoomScale = 1.0;
+    this.panX = 0;
+    this.panY = 0;
+    this.lastDecodedFrames = 0;
+    this.lastPollTime = Date.now();
+    this.startPolling();
+    this.refreshAliveSessions();
+    this.showToast('已秒切到 Windows RDP', 1600);
+    return true;
+  }
+
+  private switchFromSwitcherToMac(item: HostProfile): void {
+    const key = `${item.username.trim()}@${item.host.trim()}`;
+    if (this.bgMacAlive && key === this.activeMacHostKey) {
+      if (this.connected && !this.sshActive && this.activeSessionKind === 'mac') {
+        this.showSwitcher = false;
+        return;
+      }
+      if (this.switchToAliveMac()) return;
+    }
+    this.showSwitcher = false;
+    this.quickConnectProfile(item);
+  }
+
+  private switchFromSwitcherToRdp(item: RdpHostProfile): void {
+    const key = `${item.username.trim()}@${item.host.trim()}:${item.port}`;
+    if (this.bgRdpAlive && key === this.activeRdpHostKey) {
+      if (this.connected && !this.sshActive && this.activeSessionKind === 'rdp') {
+        this.showSwitcher = false;
+        return;
+      }
+      if (this.switchToAliveRdp()) return;
+    }
+    this.showSwitcher = false;
+    this.quickConnectRdp(item);
+  }
+
+  private switchFromSwitcherToSsh(item: SshHostProfile): void {
+    const key = `${item.username.trim()}@${item.host.trim()}:${item.port}`;
+    if (this.bgSshAlive && key === this.activeSshHostKey) {
+      this.sshActive = true;
+      this.showSwitcher = false;
+      this.showToast('已秒切到 SSH 终端', 1600);
+      return;
+    }
+    this.showSwitcher = false;
+    this.quickConnectSsh(item);
+  }
+
+  private disconnectBgSession(kind: 'mac' | 'rdp' | 'ssh'): void {
+    this.triggerHaptic();
+    if (kind === 'ssh') {
+      this.doSshDisconnect();
+      this.refreshAliveSessions();
+      return;
+    }
+    macshare.disconnectMode(kind);
+    this.refreshAliveSessions();
+    if (this.connected && !this.sshActive && this.activeSessionKind === kind) {
+      if (kind === 'mac' && this.bgRdpAlive) {
+        this.switchToAliveRdp();
+      } else if (kind === 'rdp' && this.bgMacAlive) {
+        this.switchToAliveMac();
+      } else {
+        this.doDisconnectAll();
+      }
+    } else {
+      this.showToast(kind === 'mac' ? '已断开后台 Mac 会话' : '已断开后台 RDP 会话');
+    }
+  }
+
   private doDisconnect(): void {
+    this.triggerHaptic();
+    const curKind = this.activeSessionKind;
+    macshare.disconnectMode(curKind);
+    this.refreshAliveSessions();
+    if (curKind === 'mac' && this.bgRdpAlive) {
+      this.switchToAliveRdp();
+      this.showToast('已断开 Mac，自动切回后台 Windows RDP');
+      return;
+    }
+    if (curKind === 'rdp' && this.bgMacAlive) {
+      this.switchToAliveMac();
+      this.showToast('已断开 RDP，自动切回后台 Mac');
+      return;
+    }
+    this.doDisconnectAll();
+  }
+
+  private doDisconnectAll(): void {
     this.shouldAutoReconnect = false;
+    this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
+    this.isAutoReconnecting = false;
+    this.lastRdpPassword = '';
     this.clearLongPressTimer();
     this.stopKeyRepeat();
     this.stopPolling();
+    this.stopInboxPolling();
+    this.pendingInboxItems = [];
     this.releaseAllStickyMods();
     macshare.disconnect();
     this.connected = false;
+    this.showSwitcher = false;
     this.showPanel = false;
     this.showKeyboardBar = false;
     this.showVoiceBar = false;
@@ -1895,12 +3018,15 @@ struct Index {
     this.voiceListening = false;
     this.voiceLiveText = '';
     this.voiceInput.cancel();
+    this.restoreVoiceAudioMute();
     this.kbDockMode = 0;
     this.showTopBar = true;
     this.zoomScale = 1.0;
     this.panX = 0;
     this.panY = 0;
     this.fps = 0;
+    this.bgMacAlive = false;
+    this.bgRdpAlive = false;
     this.statsText = '已断开连接';
   }
 
@@ -2009,6 +3135,21 @@ struct Index {
     }
   }
 
+  private restoreVoiceAudioMute(): void {
+    if (this.voiceTempMuted) {
+      this.voiceTempMuted = false;
+      macshare.setAudioMuted(this.audioMuted);
+    }
+  }
+
+  private cancelVoiceInput(): void {
+    this.voiceInput.cancel();
+    this.voiceListening = false;
+    this.showVoiceBar = false;
+    this.voiceLiveText = '';
+    this.restoreVoiceAudioMute();
+  }
+
   private toggleDirectVoiceInput(): void {
     if (this.readOnly) {
       this.showToast('当前为只读模式');
@@ -2021,6 +3162,11 @@ struct Index {
     }
     const ctx = this.getAbilityContext();
     if (!ctx) return;
+    // Temporarily mute remote Mac audio while recording to prevent echo interference
+    if (this.enableAudio && !this.audioMuted && this.activeSessionKind !== 'rdp') {
+      this.voiceTempMuted = true;
+      macshare.setAudioMuted(true);
+    }
     this.voiceLiveText = '';
     this.showQuickTypeBar = false;
     this.showVoiceBar = true;
@@ -2044,6 +3190,7 @@ struct Index {
       },
       onEnd: () => {
         this.voiceListening = false;
+        this.restoreVoiceAudioMute();
         setTimeout(() => {
           if (!this.voiceListening) {
             this.showVoiceBar = false;
@@ -2087,8 +3234,17 @@ struct Index {
     }
   }
 
-  private pullMacClipboard(): void {
-    const txt = macshare.getServerClipboard();
+  private async pullMacClipboard(): Promise<void> {
+    let txt = '';
+    const h = this.host.trim();
+    const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
+    // Prefer live Mac companion service (always returns latest Mac pasteboard via pbpaste)
+    if (h && tok) {
+      txt = await MacFileClient.getClipboardText(h, tok);
+    }
+    if (!txt) {
+      txt = macshare.getServerClipboard();
+    }
     if (txt) {
       this.textDraft = txt;
       try {
@@ -2099,7 +3255,7 @@ struct Index {
         this.showToast(`已读取 Mac 剪贴板 (${txt.length}字)`);
       }
     } else {
-      this.showToast('请先在 Mac 端复制一次内容');
+      this.showToast('Mac 剪贴板为空（请先在 Mac 复制文字，或确认文件服务已配对）');
     }
   }
 
@@ -3533,6 +4689,16 @@ struct Index {
           .backgroundColor('#30363D').fontColor('#E5E7EB')
           .onClick(() => this.copySshOutput())
 
+        Button('文件')
+          .fontSize(11).height(28).padding({ left: 8, right: 8 })
+          .backgroundColor('#0F766E').fontColor('#FFFFFF')
+          .onClick(() => this.openFileModal())
+
+        Button(this.aliveSessionCount() > 1 ? `切换(${this.aliveSessionCount()})` : '切换')
+          .fontSize(11).height(28).padding({ left: 8, right: 8 })
+          .backgroundColor(this.aliveSessionCount() > 1 ? '#0284C7' : '#30363D').fontColor('#FFFFFF')
+          .onClick(() => this.openSwitcher())
+
         Button('断开')
           .fontSize(11).height(28).padding({ left: 8, right: 8 })
           .backgroundColor('#DC2626').fontColor('#FFFFFF')
@@ -3670,6 +4836,948 @@ struct Index {
     .height('100%')
   }
 
+  @Builder
+  buildFileTransferModal() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#73000000')
+        .onClick(() => this.closeFileModal())
+
+      Column({ space: 10 }) {
+        // Header
+        Row({ space: 8 }) {
+          Column({ space: 2 }) {
+            Text(this.rdpShareMode ? 'Windows 共享盘' : (this.macFsMode ? 'Mac 安全文件传输' : '文件传输 (SFTP)'))
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#F9FAFB')
+            Text(this.sftpHostLabel)
+              .fontSize(11)
+              .fontColor('#9CA3AF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          if (this.rdpShareMode) {
+            Button('放入共享盘')
+              .fontSize(12)
+              .height(30)
+              .padding({ left: 12, right: 12 })
+              .borderRadius(15)
+              .backgroundColor('#2563EB')
+              .fontColor('#FFFFFF')
+              .onClick(() => { this.pickAndAddToRdpShare(); })
+
+            Button('刷新')
+              .fontSize(11)
+              .height(30)
+              .padding({ left: 9, right: 9 })
+              .borderRadius(15)
+              .backgroundColor('#374151')
+              .fontColor('#E5E7EB')
+              .onClick(() => this.refreshRdpShareList())
+          } else if (this.macFsMode) {
+            Button('上传')
+              .fontSize(12)
+              .height(30)
+              .padding({ left: 12, right: 12 })
+              .borderRadius(15)
+              .backgroundColor('#2563EB')
+              .fontColor('#FFFFFF')
+              .enabled(this.macFsOnline && !this.macFsNeedToken && !this.macFsBusy)
+              .onClick(() => { this.pickAndUploadMacFs(); })
+
+            Button('刷新')
+              .fontSize(11)
+              .height(30)
+              .padding({ left: 9, right: 9 })
+              .borderRadius(15)
+              .backgroundColor('#374151')
+              .fontColor('#E5E7EB')
+              .enabled(!this.macFsBusy)
+              .onClick(() => {
+                if (this.macFsToken) {
+                  this.loadMacFsDir(this.macFsPath);
+                } else {
+                  MacFileClient.ping(this.host.trim()).then((ok: boolean) => { this.macFsOnline = ok; });
+                }
+              })
+          } else {
+            Button('上传')
+              .fontSize(12)
+              .height(30)
+              .padding({ left: 12, right: 12 })
+              .borderRadius(15)
+              .backgroundColor('#2563EB')
+              .fontColor('#FFFFFF')
+              .enabled(this.sftpConnected && !this.sftpBusy)
+              .onClick(() => { this.pickAndUploadFile(); })
+
+            Button('刷新')
+              .fontSize(11)
+              .height(30)
+              .padding({ left: 9, right: 9 })
+              .borderRadius(15)
+              .backgroundColor('#374151')
+              .fontColor('#E5E7EB')
+              .enabled(this.sftpConnected && !this.sftpBusy)
+              .onClick(() => {
+                if (this.sftpPath) macshare.sftpListDir(this.sftpPath);
+              })
+          }
+
+          Stack() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(14)
+              .fontColor(['#9CA3AF'])
+          }
+          .width(30)
+          .height(30)
+          .borderRadius(15)
+          .backgroundColor('#1FFFFFFF')
+          .onClick(() => this.closeFileModal())
+        }
+        .width('100%')
+
+        if (this.rdpShareMode) {
+          Text('免开 SSH：在 Windows「此电脑」中打开 MacDeck 共享盘（\\\\tsclient\\MacDeck），拖入文件后点「刷新」即可保存到手机；手机「放入共享盘」的文件也会实时出现在 Windows 中。')
+            .fontSize(11)
+            .fontColor('#93C5FD')
+            .width('100%')
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor('#1E2563EB')
+
+          if (this.rdpShareEntries.length === 0) {
+            Column({ space: 6 }) {
+              Text('共享盘暂无文件')
+                .fontSize(13)
+                .fontColor('#9CA3AF')
+              Text('点右上角「放入共享盘」传给 Windows，或在 Windows 中拖入文件后点「刷新」')
+                .fontSize(11)
+                .fontColor('#6B7280')
+                .textAlign(TextAlign.Center)
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+          } else {
+            List({ space: 6 }) {
+              ForEach(this.rdpShareEntries, (entry: SftpEntry) => {
+                ListItem() {
+                  Row({ space: 10 }) {
+                    Stack() {
+                      SymbolGlyph(entry.isDir ? $r('sys.symbol.folder_fill') : $r('sys.symbol.doc_text'))
+                        .fontSize(18)
+                        .fontColor([entry.isDir ? '#60A5FA' : '#9CA3AF'])
+                    }
+                    .width(34)
+                    .height(34)
+                    .borderRadius(10)
+                    .backgroundColor(entry.isDir ? '#243B82F6' : '#18FFFFFF')
+
+                    Column({ space: 2 }) {
+                      Text(entry.name)
+                        .fontSize(13)
+                        .fontColor('#F9FAFB')
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(entry.isDir ? '文件夹' : this.formatBytes(entry.size))
+                        .fontSize(11)
+                        .fontColor('#9CA3AF')
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+
+                    if (!entry.isDir) {
+                      Button('保存')
+                        .fontSize(11)
+                        .height(26)
+                        .padding({ left: 10, right: 10 })
+                        .borderRadius(13)
+                        .backgroundColor('#059669')
+                        .fontColor('#FFFFFF')
+                        .onClick(() => { this.saveFromRdpShare(entry); })
+                    }
+
+                    Stack() {
+                      SymbolGlyph($r('sys.symbol.trash'))
+                        .fontSize(14)
+                        .fontColor(['#9CA3AF'])
+                    }
+                    .width(28)
+                    .height(28)
+                    .borderRadius(14)
+                    .backgroundColor('#14FFFFFF')
+                    .onClick(() => this.deleteFromRdpShare(entry))
+                  }
+                  .width('100%')
+                  .padding({ left: 10, right: 8, top: 8, bottom: 8 })
+                  .borderRadius(12)
+                  .backgroundColor('#14FFFFFF')
+                }
+              }, (entry: SftpEntry) => `rdp_sh_${entry.name}_${entry.size}_${entry.mtime}`)
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .scrollBar(BarState.Auto)
+          }
+        } else if (this.macFsMode) {
+          // Mac 0x1F clipboard image card (always available even without background file service)
+          Column({ space: 8 }) {
+            Row({ space: 6 }) {
+              Text('Mac 剪贴板传图')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#93C5FD')
+              Text('免开任何服务 · 走屏幕共享通道')
+                .fontSize(10)
+                .fontColor('#9CA3AF')
+            }
+            .width('100%')
+
+            Row({ space: 8 }) {
+              Button('发图片到 Mac')
+                .fontSize(12).height(32).borderRadius(16)
+                .backgroundColor('#2563EB').fontColor('#FFFFFF').layoutWeight(1)
+                .onClick(() => { this.pickAndSendMacClipImage(); })
+
+              Button(this.macClipImgSize > 0
+                ? `存 Mac 图 (${this.formatBytes(this.macClipImgSize)})`
+                : '存 Mac 剪贴板图')
+                .fontSize(12).height(32).borderRadius(16)
+                .backgroundColor(this.macClipImgSize > 0 ? '#059669' : '#374151')
+                .fontColor('#FFFFFF').layoutWeight(1)
+                .onClick(() => { this.saveMacClipImage(); })
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(10)
+          .borderRadius(12)
+          .backgroundColor('#1E2563EB')
+          .border({ width: 0.6, color: '#3360A5FA' })
+
+          if (!this.macFsOnline) {
+            Column({ space: 8 }) {
+              Text('未检测到 Mac 安全文件服务 (HTTPS:15910)')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FCD34D')
+                .width('100%')
+              Text('在 Mac 终端执行一次即可后台自启（免开 SSH）：\npython3 tools/macdeck_fileserver.py --install-launchagent --install-finder-action')
+                .fontSize(11)
+                .fontColor('#9CA3AF')
+                .width('100%')
+              Row({ space: 8 }) {
+                Button('重新检测')
+                  .fontSize(12).height(32).borderRadius(16)
+                  .backgroundColor('#2563EB').fontColor('#FFFFFF').layoutWeight(1)
+                  .onClick(() => {
+                    MacFileClient.ping(this.host.trim()).then((ok: boolean) => {
+                      this.macFsOnline = ok;
+                      if (ok && this.macFsToken) this.loadMacFsDir(this.macFsPath);
+                    });
+                  })
+                Button('改用 SFTP')
+                  .fontSize(12).height(32).borderRadius(16)
+                  .backgroundColor('#374151').fontColor('#E5E7EB').layoutWeight(1)
+                  .onClick(() => this.openMacSftpFallback())
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(12)
+            .borderRadius(12)
+            .backgroundColor('#18FFFFFF')
+          } else if (this.macFsNeedToken) {
+            Column({ space: 8 }) {
+              Text('首次配对：请输入 Mac 端生成的访问口令 (Token)')
+                .fontSize(12)
+                .fontColor('#E5E7EB')
+                .width('100%')
+              if (this.macFsError) {
+                Text(this.macFsError).fontSize(11).fontColor('#FCA5A5').width('100%')
+              }
+              Row({ space: 6 }) {
+                TextInput({ placeholder: '粘贴 32 位 Token', text: this.macFsToken })
+                  .height(36).fontSize(13).fontColor('#FFFFFF').placeholderColor('#9CA3AF')
+                  .backgroundColor('#26FFFFFF').borderRadius(10).layoutWeight(1)
+                  .onChange((v: string) => { this.macFsToken = v; })
+                  .onSubmit(() => { this.loadMacFsDir(''); })
+                Button('连接')
+                  .fontSize(12).height(36).padding({ left: 14, right: 14 }).borderRadius(10)
+                  .backgroundColor('#10B981').fontColor('#FFFFFF')
+                  .onClick(() => { this.loadMacFsDir(''); })
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(12)
+            .borderRadius(12)
+            .backgroundColor('#18FFFFFF')
+          } else {
+            Row({ space: 6 }) {
+              Button('上级')
+                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                .backgroundColor('#374151').fontColor('#E5E7EB')
+                .enabled(!this.macFsBusy && this.macFsPath.length > 0)
+                .onClick(() => {
+                  const idx = this.macFsPath.lastIndexOf('/');
+                  this.loadMacFsDir(idx > 0 ? this.macFsPath.substring(0, idx) : '');
+                })
+              Button('根目录')
+                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                .backgroundColor('#374151').fontColor('#E5E7EB')
+                .enabled(!this.macFsBusy)
+                .onClick(() => { this.loadMacFsDir(''); })
+              Button('收件箱')
+                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                .backgroundColor('#0F766E').fontColor('#FFFFFF')
+                .enabled(!this.macFsBusy)
+                .onClick(() => { this.loadMacFsDir('_inbox'); })
+              Button('+ 文件夹')
+                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                .backgroundColor(this.showNewFolderInput ? '#2563EB' : '#374151').fontColor('#FFFFFF')
+                .enabled(!this.macFsBusy)
+                .onClick(() => { this.showNewFolderInput = !this.showNewFolderInput; })
+            }
+            .width('100%')
+
+            Text(`~/MacDeckShare${this.macFsPath ? '/' + this.macFsPath : ''}`)
+              .fontSize(11).fontColor('#93C5FD').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%').padding({ left: 10, right: 10, top: 5, bottom: 5 }).borderRadius(8)
+              .backgroundColor('#14FFFFFF')
+
+            if (this.showNewFolderInput) {
+              Row({ space: 6 }) {
+                TextInput({ placeholder: '输入新文件夹名称', text: this.newFolderName })
+                  .height(34).fontSize(13).fontColor('#FFFFFF').placeholderColor('#9CA3AF')
+                  .backgroundColor('#26FFFFFF').borderRadius(10).layoutWeight(1)
+                  .onChange((v: string) => { this.newFolderName = v; })
+                  .onSubmit(() => { this.createMacFsFolder(); })
+                Button('创建')
+                  .fontSize(12).height(34).padding({ left: 12, right: 12 }).borderRadius(10)
+                  .backgroundColor('#10B981').fontColor('#FFFFFF')
+                  .onClick(() => { this.createMacFsFolder(); })
+              }
+              .width('100%')
+            }
+
+            if (this.macFsError) {
+              Text(this.macFsError).fontSize(12).fontColor('#FCA5A5').width('100%')
+            }
+
+            List({ space: 6 }) {
+              ForEach(this.macFsEntries, (entry: SftpEntry) => {
+                ListItem() {
+                  Row({ space: 10 }) {
+                    Stack() {
+                      SymbolGlyph(entry.isDir ? $r('sys.symbol.folder_fill') : $r('sys.symbol.doc_text'))
+                        .fontSize(18)
+                        .fontColor([entry.isDir ? '#60A5FA' : '#9CA3AF'])
+                    }
+                    .width(34).height(34).borderRadius(10)
+                    .backgroundColor(entry.isDir ? '#243B82F6' : '#18FFFFFF')
+
+                    Column({ space: 2 }) {
+                      Text(entry.name)
+                        .fontSize(13).fontColor('#F9FAFB').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(entry.isDir ? '文件夹' : this.formatBytes(entry.size))
+                        .fontSize(11).fontColor('#9CA3AF')
+                    }
+                    .alignItems(HorizontalAlign.Start).layoutWeight(1)
+
+                    if (!entry.isDir) {
+                      Button('下载')
+                        .fontSize(11).height(26).padding({ left: 10, right: 10 }).borderRadius(13)
+                        .backgroundColor('#059669').fontColor('#FFFFFF')
+                        .enabled(!this.macFsBusy)
+                        .onClick(() => { this.pickAndDownloadMacFs(entry); })
+                    }
+
+                    Stack() {
+                      SymbolGlyph($r('sys.symbol.trash')).fontSize(14).fontColor(['#9CA3AF'])
+                    }
+                    .width(28).height(28).borderRadius(14).backgroundColor('#14FFFFFF')
+                    .onClick(() => { this.deleteMacFsEntry(entry); })
+                  }
+                  .width('100%').padding({ left: 10, right: 8, top: 8, bottom: 8 }).borderRadius(12)
+                  .backgroundColor('#14FFFFFF')
+                  .onClick(() => {
+                    if (entry.isDir && !this.macFsBusy) {
+                      const next = this.macFsPath ? `${this.macFsPath}/${entry.name}` : entry.name;
+                      this.loadMacFsDir(next);
+                    }
+                  })
+                }
+              }, (entry: SftpEntry) => `mfs_${this.macFsPath}/${entry.name}_${entry.size}_${entry.mtime}`)
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .scrollBar(BarState.Auto)
+          }
+        } else {
+
+        // Mac 0x1F clipboard image card (zero-config, no Remote Login needed)
+        if (this.connected && !this.sshActive && this.activeSessionKind === 'mac') {
+          Column({ space: 8 }) {
+            Row({ space: 6 }) {
+              Text('Mac 剪贴板传图')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#93C5FD')
+              Text('免开远程登录 · 走屏幕共享通道')
+                .fontSize(10)
+                .fontColor('#9CA3AF')
+            }
+            .width('100%')
+
+            Row({ space: 8 }) {
+              Button('发图片到 Mac')
+                .fontSize(12)
+                .height(32)
+                .borderRadius(16)
+                .backgroundColor('#2563EB')
+                .fontColor('#FFFFFF')
+                .layoutWeight(1)
+                .onClick(() => { this.pickAndSendMacClipImage(); })
+
+              Button(this.macClipImgSize > 0
+                ? `存 Mac 图 (${this.formatBytes(this.macClipImgSize)})`
+                : '存 Mac 剪贴板图')
+                .fontSize(12)
+                .height(32)
+                .borderRadius(16)
+                .backgroundColor(this.macClipImgSize > 0 ? '#059669' : '#374151')
+                .fontColor('#FFFFFF')
+                .layoutWeight(1)
+                .onClick(() => { this.saveMacClipImage(); })
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(10)
+          .borderRadius(12)
+          .backgroundColor('#1E2563EB')
+          .border({ width: 0.6, color: '#3360A5FA' })
+        }
+
+        // Quick navigation bar
+        Scroll() {
+          Row({ space: 6 }) {
+            Button('上级')
+              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+              .backgroundColor('#374151').fontColor('#E5E7EB')
+              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpPath !== '/')
+              .onClick(() => macshare.sftpListDir(this.parentRemotePath(this.sftpPath)))
+
+            Button('主目录')
+              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+              .backgroundColor('#374151').fontColor('#E5E7EB')
+              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpHomePath.length > 0)
+              .onClick(() => macshare.sftpListDir(this.sftpHomePath))
+
+            Button('桌面')
+              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+              .backgroundColor('#374151').fontColor('#E5E7EB')
+              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpHomePath.length > 0)
+              .onClick(() => macshare.sftpListDir(this.joinRemotePath(this.sftpHomePath, 'Desktop')))
+
+            Button('下载')
+              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+              .backgroundColor('#374151').fontColor('#E5E7EB')
+              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpHomePath.length > 0)
+              .onClick(() => macshare.sftpListDir(this.joinRemotePath(this.sftpHomePath, 'Downloads')))
+
+            Button('文稿')
+              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+              .backgroundColor('#374151').fontColor('#E5E7EB')
+              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpHomePath.length > 0)
+              .onClick(() => macshare.sftpListDir(this.joinRemotePath(this.sftpHomePath, 'Documents')))
+
+            Button('+ 文件夹')
+              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+              .backgroundColor(this.showNewFolderInput ? '#2563EB' : '#374151').fontColor('#FFFFFF')
+              .enabled(this.sftpConnected && !this.sftpBusy)
+              .onClick(() => { this.showNewFolderInput = !this.showNewFolderInput; })
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+
+        // Current path pill
+        if (this.sftpPath) {
+          Text(this.sftpPath)
+            .fontSize(11)
+            .fontColor('#93C5FD')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .borderRadius(8)
+            .backgroundColor('#14FFFFFF')
+        }
+
+        // Inline new folder row
+        if (this.showNewFolderInput) {
+          Row({ space: 6 }) {
+            TextInput({ placeholder: '输入新文件夹名称', text: this.newFolderName })
+              .height(34)
+              .fontSize(13)
+              .fontColor('#FFFFFF')
+              .placeholderColor('#9CA3AF')
+              .backgroundColor('#26FFFFFF')
+              .borderRadius(10)
+              .layoutWeight(1)
+              .onChange((v: string) => { this.newFolderName = v; })
+              .onSubmit(() => this.createRemoteFolder())
+
+            Button('创建')
+              .fontSize(12)
+              .height(34)
+              .padding({ left: 12, right: 12 })
+              .borderRadius(10)
+              .backgroundColor('#10B981')
+              .fontColor('#FFFFFF')
+              .onClick(() => this.createRemoteFolder())
+          }
+          .width('100%')
+        }
+
+        // Live transfer progress card
+        if (this.sftpTransferOp) {
+          Column({ space: 6 }) {
+            Row({ space: 8 }) {
+              Text(`${this.sftpTransferOp === 'upload' ? '正在上传' : '正在下载'}: ${this.sftpTransferName}`)
+                .fontSize(12)
+                .fontColor('#F9FAFB')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+
+              Text(this.sftpTotal > 0
+                ? `${this.formatBytes(this.sftpTransferred)} / ${this.formatBytes(this.sftpTotal)}`
+                : this.formatBytes(this.sftpTransferred))
+                .fontSize(11)
+                .fontColor('#93C5FD')
+
+              Button('取消')
+                .fontSize(11)
+                .height(24)
+                .padding({ left: 8, right: 8 })
+                .borderRadius(12)
+                .backgroundColor('#DC2626')
+                .fontColor('#FFFFFF')
+                .onClick(() => macshare.sftpCancel())
+            }
+            .width('100%')
+
+            Progress({
+              value: this.sftpTotal > 0 ? Math.min(100, Math.round(this.sftpTransferred * 100 / this.sftpTotal)) : 0,
+              total: 100,
+              type: ProgressType.Linear
+            })
+              .width('100%')
+              .color('#3B82F6')
+              .backgroundColor('#33FFFFFF')
+          }
+          .width('100%')
+          .padding(10)
+          .borderRadius(12)
+          .backgroundColor('#242563EB')
+        }
+
+        // Error banner
+        if (this.sftpErrorText) {
+          Column({ space: 4 }) {
+            Text(this.sftpErrorText)
+              .fontSize(12)
+              .fontColor('#FCA5A5')
+              .width('100%')
+            if (!this.sftpConnected) {
+              Text('提示：Mac 请在「系统设置 → 通用 → 共享」开启「远程登录」；Windows 请启用 OpenSSH Server。')
+                .fontSize(11)
+                .fontColor('#9CA3AF')
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(10)
+          .borderRadius(10)
+          .backgroundColor('#26EF4444')
+        }
+
+        // Directory listing
+        if (!this.sftpConnected && !this.sftpErrorText) {
+          Column({ space: 8 }) {
+            LoadingProgress().width(32).height(32).color('#60A5FA')
+            Text(this.sftpStateText || '正在连接 SFTP...')
+              .fontSize(12)
+              .fontColor('#9CA3AF')
+          }
+          .width('100%')
+          .height(200)
+          .justifyContent(FlexAlign.Center)
+        } else {
+          List({ space: 6 }) {
+            ForEach(this.sftpEntries, (entry: SftpEntry) => {
+              ListItem() {
+                Row({ space: 10 }) {
+                  Stack() {
+                    SymbolGlyph(entry.isDir ? $r('sys.symbol.folder_fill') : $r('sys.symbol.doc_text'))
+                      .fontSize(18)
+                      .fontColor([entry.isDir ? '#60A5FA' : '#9CA3AF'])
+                  }
+                  .width(34)
+                  .height(34)
+                  .borderRadius(10)
+                  .backgroundColor(entry.isDir ? '#243B82F6' : '#18FFFFFF')
+
+                  Column({ space: 2 }) {
+                    Text(entry.name)
+                      .fontSize(13)
+                      .fontColor('#F9FAFB')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(entry.isDir ? '文件夹' : this.formatBytes(entry.size))
+                      .fontSize(11)
+                      .fontColor('#9CA3AF')
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  if (!entry.isDir) {
+                    Button('下载')
+                      .fontSize(11)
+                      .height(26)
+                      .padding({ left: 10, right: 10 })
+                      .borderRadius(13)
+                      .backgroundColor('#059669')
+                      .fontColor('#FFFFFF')
+                      .enabled(!this.sftpBusy)
+                      .onClick(() => { this.pickAndDownloadFile(entry); })
+                  }
+
+                  Stack() {
+                    SymbolGlyph($r('sys.symbol.trash'))
+                      .fontSize(14)
+                      .fontColor(['#9CA3AF'])
+                  }
+                  .width(28)
+                  .height(28)
+                  .borderRadius(14)
+                  .backgroundColor('#14FFFFFF')
+                  .onClick(() => {
+                    if (!this.sftpBusy) {
+                      const target = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', entry.name);
+                      macshare.sftpRemove(target, entry.isDir);
+                    }
+                  })
+                }
+                .width('100%')
+                .padding({ left: 10, right: 8, top: 8, bottom: 8 })
+                .borderRadius(12)
+                .backgroundColor('#14FFFFFF')
+                .onClick(() => {
+                  if (entry.isDir && !this.sftpBusy) {
+                    const nextDir = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', entry.name);
+                    macshare.sftpListDir(nextDir);
+                  }
+                })
+              }
+            }, (entry: SftpEntry) => `${this.sftpPath}/${entry.name}_${entry.isDir ? 1 : 0}_${entry.size}`)
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .scrollBar(BarState.Auto)
+        }
+        }
+      }
+      .width('92%')
+      .height('78%')
+      .constraintSize({ maxWidth: 460 })
+      .padding(14)
+      .borderRadius(20)
+      .backgroundColor('#F2111827')
+      .border({ width: 0.8, color: '#26FFFFFF' })
+      .shadow({ radius: 24, color: '#80000000', offsetX: 0, offsetY: 8 })
+      .onTouch((e: TouchEvent) => { e.stopPropagation(); })
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  buildSessionSwitcher() {
+    Stack({ alignContent: Alignment.Top }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
+        .onClick(() => { this.showSwitcher = false; })
+
+      Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          Text('切换远程会话')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#F9FAFB')
+            .layoutWeight(1)
+
+          if (this.bgMacAlive || this.bgRdpAlive || this.bgSshAlive) {
+            Button('全部断开')
+              .fontSize(11)
+              .height(26)
+              .padding({ left: 10, right: 10 })
+              .borderRadius(13)
+              .backgroundColor('#33EF4444')
+              .fontColor('#FCA5A5')
+              .onClick(() => {
+                if (this.bgSshAlive) this.doSshDisconnect();
+                this.doDisconnectAll();
+              })
+          }
+
+          Stack() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(14)
+              .fontColor(['#9CA3AF'])
+          }
+          .width(28)
+          .height(28)
+          .borderRadius(14)
+          .backgroundColor('#1FFFFFFF')
+          .onClick(() => { this.showSwitcher = false; })
+        }
+        .width('100%')
+
+        Text('Mac 屏幕共享、Windows RDP 与 SSH 可同时在线，点击绿色「在线」主机可 0 秒瞬切')
+          .fontSize(11)
+          .fontColor('#9CA3AF')
+          .width('100%')
+
+        Scroll() {
+          Column({ space: 10 }) {
+            if (this.recentHosts.length > 0) {
+              Text('Mac 屏幕共享')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#93C5FD')
+                .width('100%')
+
+              ForEach(this.recentHosts, (item: HostProfile) => {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Text(item.alias ? item.alias : item.host)
+                      .fontSize(13)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor('#F9FAFB')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(`${item.username}@${item.host}`)
+                      .fontSize(11)
+                      .fontColor('#9CA3AF')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  if (this.connected && !this.sshActive && this.activeSessionKind === 'mac'
+                    && `${item.username.trim()}@${item.host.trim()}` === this.activeMacHostKey) {
+                    Text('当前')
+                      .fontSize(11)
+                      .fontColor('#FFFFFF')
+                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                      .borderRadius(10)
+                      .backgroundColor('#2563EB')
+                  } else if (this.bgMacAlive
+                    && `${item.username.trim()}@${item.host.trim()}` === this.activeMacHostKey) {
+                    Text('在线 · 秒切')
+                      .fontSize(11)
+                      .fontColor('#D1FAE5')
+                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                      .borderRadius(10)
+                      .backgroundColor('#059669')
+                    Stack() {
+                      SymbolGlyph($r('sys.symbol.xmark'))
+                        .fontSize(11)
+                        .fontColor(['#FCA5A5'])
+                    }
+                    .width(24)
+                    .height(24)
+                    .borderRadius(12)
+                    .backgroundColor('#26EF4444')
+                    .onClick(() => this.disconnectBgSession('mac'))
+                  } else {
+                    Text('切换')
+                      .fontSize(11)
+                      .fontColor('#9CA3AF')
+                  }
+                }
+                .width('100%')
+                .padding({ left: 12, right: 10, top: 10, bottom: 10 })
+                .borderRadius(12)
+                .backgroundColor('#16FFFFFF')
+                .onClick(() => this.switchFromSwitcherToMac(item))
+              }, (item: HostProfile) => `sw_mac_${item.username}@${item.host}`)
+            }
+
+            if (this.rdpHosts.length > 0) {
+              Text('Windows RDP')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#6EE7B7')
+                .width('100%')
+
+              ForEach(this.rdpHosts, (item: RdpHostProfile) => {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Text(item.alias ? item.alias : item.host)
+                      .fontSize(13)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor('#F9FAFB')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(`${item.username}@${item.host}:${item.port}`)
+                      .fontSize(11)
+                      .fontColor('#9CA3AF')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  if (this.connected && !this.sshActive && this.activeSessionKind === 'rdp'
+                    && `${item.username.trim()}@${item.host.trim()}:${item.port}` === this.activeRdpHostKey) {
+                    Text('当前')
+                      .fontSize(11)
+                      .fontColor('#FFFFFF')
+                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                      .borderRadius(10)
+                      .backgroundColor('#2563EB')
+                  } else if (this.bgRdpAlive
+                    && `${item.username.trim()}@${item.host.trim()}:${item.port}` === this.activeRdpHostKey) {
+                    Text('在线 · 秒切')
+                      .fontSize(11)
+                      .fontColor('#D1FAE5')
+                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                      .borderRadius(10)
+                      .backgroundColor('#059669')
+                    Stack() {
+                      SymbolGlyph($r('sys.symbol.xmark'))
+                        .fontSize(11)
+                        .fontColor(['#FCA5A5'])
+                    }
+                    .width(24)
+                    .height(24)
+                    .borderRadius(12)
+                    .backgroundColor('#26EF4444')
+                    .onClick(() => this.disconnectBgSession('rdp'))
+                  } else {
+                    Text('切换')
+                      .fontSize(11)
+                      .fontColor('#9CA3AF')
+                  }
+                }
+                .width('100%')
+                .padding({ left: 12, right: 10, top: 10, bottom: 10 })
+                .borderRadius(12)
+                .backgroundColor('#16FFFFFF')
+                .onClick(() => this.switchFromSwitcherToRdp(item))
+              }, (item: RdpHostProfile) => `sw_rdp_${item.username}@${item.host}:${item.port}`)
+            }
+
+            if (this.sshHosts.length > 0) {
+              Text('SSH 终端')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FCD34D')
+                .width('100%')
+
+              ForEach(this.sshHosts, (item: SshHostProfile) => {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Text(item.alias ? item.alias : item.host)
+                      .fontSize(13)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor('#F9FAFB')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(`${item.username}@${item.host}:${item.port}`)
+                      .fontSize(11)
+                      .fontColor('#9CA3AF')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  if (this.sshActive
+                    && `${item.username.trim()}@${item.host.trim()}:${item.port}` === this.activeSshHostKey) {
+                    Text('当前')
+                      .fontSize(11)
+                      .fontColor('#FFFFFF')
+                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                      .borderRadius(10)
+                      .backgroundColor('#2563EB')
+                  } else if (this.bgSshAlive
+                    && `${item.username.trim()}@${item.host.trim()}:${item.port}` === this.activeSshHostKey) {
+                    Text('在线 · 秒切')
+                      .fontSize(11)
+                      .fontColor('#D1FAE5')
+                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                      .borderRadius(10)
+                      .backgroundColor('#059669')
+                    Stack() {
+                      SymbolGlyph($r('sys.symbol.xmark'))
+                        .fontSize(11)
+                        .fontColor(['#FCA5A5'])
+                    }
+                    .width(24)
+                    .height(24)
+                    .borderRadius(12)
+                    .backgroundColor('#26EF4444')
+                    .onClick(() => this.disconnectBgSession('ssh'))
+                  } else {
+                    Text('切换')
+                      .fontSize(11)
+                      .fontColor('#9CA3AF')
+                  }
+                }
+                .width('100%')
+                .padding({ left: 12, right: 10, top: 10, bottom: 10 })
+                .borderRadius(12)
+                .backgroundColor('#16FFFFFF')
+                .onClick(() => this.switchFromSwitcherToSsh(item))
+              }, (item: SshHostProfile) => `sw_ssh_${item.username}@${item.host}:${item.port}`)
+            }
+          }
+          .width('100%')
+        }
+        .constraintSize({ maxHeight: '62%' })
+        .scrollBar(BarState.Auto)
+      }
+      .width('90%')
+      .constraintSize({ maxWidth: 400 })
+      .margin({ top: 54 })
+      .padding(14)
+      .borderRadius(18)
+      .backgroundColor('#F0111827')
+      .border({ width: 0.8, color: '#26FFFFFF' })
+      .shadow({ radius: 22, color: '#66000000', offsetX: 0, offsetY: 8 })
+      .onTouch((e: TouchEvent) => { e.stopPropagation(); })
+    }
+    .width('100%')
+    .height('100%')
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       // 硬件解码直出 Surface（始终常驻挂载，确保 OHNativeWindow 就绪；键盘/输入法展开时自动上浮避让）
@@ -3769,6 +5877,20 @@ struct Index {
                   .backgroundColor(this.audioMuted ? '#4B5563' : '#059669')
                   .onClick(() => this.toggleMute())
               }
+
+              Button('文件')
+                .fontSize(11)
+                .height(28)
+                .padding({ left: 7, right: 7 })
+                .backgroundColor('#0F766E')
+                .onClick(() => this.openFileModal())
+
+              Button(this.aliveSessionCount() > 1 ? `切换(${this.aliveSessionCount()})` : '切换')
+                .fontSize(11)
+                .height(28)
+                .padding({ left: 7, right: 7 })
+                .backgroundColor(this.aliveSessionCount() > 1 ? '#0284C7' : '#374151')
+                .onClick(() => this.openSwitcher())
 
               Button('↻')
                 .fontSize(13)
@@ -4092,6 +6214,17 @@ struct Index {
                     .fontColor('#FFFFFF')
                     .backgroundColor('#EF4444')
                     .onClick(() => this.voiceInput.stop())
+
+                  Stack() {
+                    SymbolGlyph($r('sys.symbol.xmark'))
+                      .fontSize(13)
+                      .fontColor(['#6B7280'])
+                  }
+                  .width(28)
+                  .height(28)
+                  .borderRadius(14)
+                  .backgroundColor('#14000000')
+                  .onClick(() => this.cancelVoiceInput())
                 }
               }
               .width('88%')
@@ -4116,8 +6249,7 @@ struct Index {
               .backgroundColor('#F3F4F6')
               .onClick(() => {
                 this.triggerHaptic();
-                this.voiceInput.cancel();
-                this.showVoiceBar = false;
+                this.cancelVoiceInput();
                 this.showQuickTypeBar = false;
                 this.kbTab = 1;
                 this.kbDockMode = 2;
@@ -4133,8 +6265,7 @@ struct Index {
               .backgroundColor(this.showQuickTypeBar ? '#0A59F7' : '#F3F4F6')
               .onClick(() => {
                 this.triggerHaptic();
-                this.voiceInput.cancel();
-                this.showVoiceBar = false;
+                this.cancelVoiceInput();
                 this.showQuickTypeBar = !this.showQuickTypeBar;
                 if (this.showQuickTypeBar) {
                   setTimeout(() => {
@@ -4217,6 +6348,22 @@ struct Index {
                 }
               })
 
+              // 远端剪贴板粘贴快捷键（Mac ⌘V / Windows Ctrl+V）
+              Row({ space: 3 }) {
+                Text(this.activeSessionKind === 'rdp' ? 'Ctrl+V' : '⌘V')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#047857')
+              }
+              .height(36).padding({ left: 10, right: 10 }).borderRadius(18)
+              .backgroundColor('#ECFDF5')
+              .onClick(() => {
+                if (!this.readOnly) {
+                  this.triggerHaptic();
+                  macshare.sendKeyTap(0x0076, this.activeSessionKind === 'rdp' ? 4 : 1);
+                }
+              })
+
               // 粘贴手机剪贴板
               PasteButton({ text: PasteDescription.PASTE })
                 .height(34)
@@ -4239,8 +6386,7 @@ struct Index {
               .width(32).height(36).borderRadius(18)
               .onClick(() => {
                 this.triggerHaptic();
-                this.voiceInput.cancel();
-                this.showVoiceBar = false;
+                this.cancelVoiceInput();
                 this.showQuickTypeBar = false;
                 this.kbDockMode = 0;
                 this.showKeyboardBar = false;
@@ -4410,13 +6556,13 @@ struct Index {
               ForEach(ROW_NUMS, (k: MacKeyDef) => {
                 if (k.repeatable) {
                   Button(k.label)
-                    .fontSize(11).height(32).padding(0)
+                    .fontSize(14).fontWeight(FontWeight.Medium).height(36).padding(0)
                     .layoutWeight(k.weight ? k.weight : 1)
                     .backgroundColor('#4B5563')
                     .onTouch((e: TouchEvent) => this.handleRepeatableKeyTouch(e, k.keysym))
                 } else {
                   Button(((this.stickyMods & 8) !== 0 && k.shiftLabel) ? k.shiftLabel : k.label)
-                    .fontSize(11).height(32).padding(0)
+                    .fontSize(14).fontWeight(FontWeight.Medium).height(36).padding(0)
                     .layoutWeight(k.weight ? k.weight : 1)
                     .backgroundColor('#374151')
                     .onClick(() => this.tapMacKey(k))
@@ -4427,7 +6573,7 @@ struct Index {
             Row({ space: 3 }) {
               ForEach(ROW_QWERTY, (k: MacKeyDef) => {
                 Button(((this.stickyMods & 8) !== 0 && k.shiftLabel) ? k.shiftLabel : k.label)
-                  .fontSize(12).height(34).padding(0)
+                  .fontSize(17).fontWeight(FontWeight.Medium).height(40).padding(0)
                   .layoutWeight(k.weight ? k.weight : 1)
                   .backgroundColor('#374151')
                   .onClick(() => this.tapMacKey(k))
@@ -4437,7 +6583,7 @@ struct Index {
             Row({ space: 3 }) {
               ForEach(ROW_ASDF, (k: MacKeyDef) => {
                 Button(((this.stickyMods & 8) !== 0 && k.shiftLabel) ? k.shiftLabel : k.label)
-                  .fontSize(12).height(34).padding(0)
+                  .fontSize(17).fontWeight(FontWeight.Medium).height(40).padding(0)
                   .layoutWeight(k.weight ? k.weight : 1)
                   .backgroundColor('#374151')
                   .onClick(() => this.tapMacKey(k))
@@ -4446,52 +6592,52 @@ struct Index {
 
             Row({ space: 3 }) {
               Button('⇧')
-                .fontSize(12).height(34).padding(0).layoutWeight(1.4)
+                .fontSize(16).fontWeight(FontWeight.Medium).height(40).padding(0).layoutWeight(1.4)
                 .backgroundColor((this.stickyMods & 8) !== 0 ? '#2563EB' : '#4B5563')
                 .onClick(() => this.toggleStickyMod(8, 0xFFE1))
 
               ForEach(ROW_ZXCV, (k: MacKeyDef) => {
                 Button(((this.stickyMods & 8) !== 0 && k.shiftLabel) ? k.shiftLabel : k.label)
-                  .fontSize(12).height(34).padding(0)
+                  .fontSize(17).fontWeight(FontWeight.Medium).height(40).padding(0)
                   .layoutWeight(1)
                   .backgroundColor('#374151')
                   .onClick(() => this.tapMacKey(k))
               }, (k: MacKeyDef) => k.label)
 
               Button('↑')
-                .fontSize(12).height(34).padding(0).layoutWeight(1.2)
+                .fontSize(16).fontWeight(FontWeight.Medium).height(40).padding(0).layoutWeight(1.2)
                 .backgroundColor('#4B5563')
                 .onTouch((e: TouchEvent) => this.handleRepeatableKeyTouch(e, 0xFF52))
             }.width('100%')
 
             Row({ space: 4 }) {
               Button('⌃C')
-                .fontSize(11).height(32).padding(0).layoutWeight(1.2)
+                .fontSize(13).fontWeight(FontWeight.Medium).height(36).padding(0).layoutWeight(1.2)
                 .backgroundColor('#4B5563')
                 .onClick(() => this.tapQuickKey({ label: '⌃C', keysym: 0x0063, mod: 4 }))
 
               Button('Del')
-                .fontSize(11).height(32).padding(0).layoutWeight(1.2)
+                .fontSize(13).fontWeight(FontWeight.Medium).height(36).padding(0).layoutWeight(1.2)
                 .backgroundColor('#4B5563')
                 .onTouch((e: TouchEvent) => this.handleRepeatableKeyTouch(e, 0xFFFF))
 
               Button('Space')
-                .fontSize(12).height(32).padding(0).layoutWeight(4.5)
+                .fontSize(14).fontWeight(FontWeight.Medium).height(36).padding(0).layoutWeight(4.5)
                 .backgroundColor('#374151')
                 .onTouch((e: TouchEvent) => this.handleRepeatableKeyTouch(e, 0x0020))
 
               Button('←')
-                .fontSize(12).height(32).padding(0).layoutWeight(1.1)
+                .fontSize(15).fontWeight(FontWeight.Medium).height(36).padding(0).layoutWeight(1.1)
                 .backgroundColor('#4B5563')
                 .onTouch((e: TouchEvent) => this.handleRepeatableKeyTouch(e, 0xFF51))
 
               Button('↓')
-                .fontSize(12).height(32).padding(0).layoutWeight(1.1)
+                .fontSize(15).fontWeight(FontWeight.Medium).height(36).padding(0).layoutWeight(1.1)
                 .backgroundColor('#4B5563')
                 .onTouch((e: TouchEvent) => this.handleRepeatableKeyTouch(e, 0xFF54))
 
               Button('→')
-                .fontSize(12).height(32).padding(0).layoutWeight(1.1)
+                .fontSize(15).fontWeight(FontWeight.Medium).height(36).padding(0).layoutWeight(1.1)
                 .backgroundColor('#4B5563')
                 .onTouch((e: TouchEvent) => this.handleRepeatableKeyTouch(e, 0xFF53))
             }.width('100%')
@@ -4558,6 +6704,126 @@ struct Index {
           }
         })
         }
+      }
+
+      if (this.showSwitcher && (this.connected || this.sshActive)) {
+        this.buildSessionSwitcher()
+      }
+
+      if (this.showFileModal && (this.connected || this.sshActive)) {
+        this.buildFileTransferModal()
+      }
+
+      // Mac Finder 一键推送到手机：实时浮窗接收条（支持单文件与多文件批量保存 + 实时进度）
+      if (this.connected && !this.sshActive && this.activeSessionKind === 'mac' && this.pendingInboxItems.length > 0) {
+        Column({ space: 6 }) {
+          Row({ space: 6 }) {
+            Column({ space: 2 }) {
+              Text(this.inboxDownloadingId
+                ? `正在下载${this.inboxBatchLabel ? ' ' + this.inboxBatchLabel : ''} (${this.inboxDlTotal > 0 ? Math.min(100, Math.round(this.inboxDlReceived * 100 / this.inboxDlTotal)) : 0}%)`
+                : (this.pendingInboxItems.length > 1
+                  ? `Mac 发来 ${this.pendingInboxItems.length} 个文件 · 共 ${this.formatBytes(this.totalInboxBytes())}`
+                  : 'Mac 发来文件'))
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#93C5FD')
+              Text(this.inboxDownloadingId
+                ? `${this.pendingInboxItems[0].name} · ${this.formatBytes(this.inboxDlReceived)} / ${this.formatBytes(this.inboxDlTotal)}`
+                : (this.pendingInboxItems.length > 1
+                  ? `${this.pendingInboxItems[0].name} 等 ${this.pendingInboxItems.length} 项`
+                  : `${this.pendingInboxItems[0].name} · ${this.formatBytes(this.pendingInboxItems[0].size)}`))
+                .fontSize(12)
+                .fontColor('#FFFFFF')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            if (!this.inboxDownloadingId) {
+              if (this.pendingInboxItems.length > 1) {
+                Button(`全存(${this.pendingInboxItems.length})`)
+                  .fontSize(11)
+                  .height(30)
+                  .padding({ left: 10, right: 10 })
+                  .borderRadius(15)
+                  .backgroundColor('#10B981')
+                  .fontColor('#FFFFFF')
+                  .onClick(() => { this.saveAllInboxItems(); })
+
+                Button('全忽略')
+                  .fontSize(11)
+                  .height(30)
+                  .padding({ left: 8, right: 8 })
+                  .borderRadius(15)
+                  .backgroundColor('#374151')
+                  .fontColor('#E5E7EB')
+                  .onClick(() => { this.dismissAllInboxItems(); })
+              } else {
+                Button('保存')
+                  .fontSize(12)
+                  .height(30)
+                  .padding({ left: 12, right: 12 })
+                  .borderRadius(15)
+                  .backgroundColor('#10B981')
+                  .fontColor('#FFFFFF')
+                  .onClick(() => { this.saveInboxItem(this.pendingInboxItems[0]); })
+
+                Stack() {
+                  SymbolGlyph($r('sys.symbol.xmark'))
+                    .fontSize(13)
+                    .fontColor(['#9CA3AF'])
+                }
+                .width(28)
+                .height(28)
+                .borderRadius(14)
+                .backgroundColor('#1FFFFFFF')
+                .onClick(() => { this.dismissInboxItem(this.pendingInboxItems[0]); })
+              }
+            }
+          }
+          .width('100%')
+
+          if (this.inboxDownloadingId) {
+            Progress({
+              value: this.inboxDlTotal > 0 ? Math.min(100, Math.round(this.inboxDlReceived * 100 / this.inboxDlTotal)) : 0,
+              total: 100,
+              type: ProgressType.Linear
+            })
+              .width('100%')
+              .color('#10B981')
+              .backgroundColor('#33FFFFFF')
+          }
+        }
+        .width('92%')
+        .constraintSize({ maxWidth: 440 })
+        .padding({ left: 14, right: 10, top: 8, bottom: 8 })
+        .borderRadius(16)
+        .backgroundColor('#E8111827')
+        .border({ width: 0.8, color: '#4460A5FA' })
+        .shadow({ radius: 16, color: '#66000000', offsetX: 0, offsetY: 4 })
+        .position({ x: '4%', y: 52 })
+        .onTouch((e: TouchEvent) => { e.stopPropagation(); })
+      }
+
+      // 系统分享回传进度浮条
+      if (this.shareUploadStatus) {
+        Row({ space: 8 }) {
+          LoadingProgress().width(18).height(18).color('#60A5FA')
+          Text(this.shareUploadStatus)
+            .fontSize(12)
+            .fontColor('#FFFFFF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('90%')
+        .constraintSize({ maxWidth: 420 })
+        .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+        .borderRadius(16)
+        .backgroundColor('#E8111827')
+        .border({ width: 0.8, color: '#4460A5FA' })
+        .position({ x: '5%', y: 52 })
       }
     }
     .width('100%')

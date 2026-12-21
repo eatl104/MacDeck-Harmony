@@ -47,12 +47,17 @@ void AppController::compute_target_dims(float scale, uint32_t& out_w, uint32_t& 
 bool AppController::connect(const ConnectConfig& in_cfg) {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
     bool was_rdp = (active_mode_.load() == ActiveDesktopMode::kRdp);
-    rdp_client_.stop();
+#ifdef __OHOS__
+    // Keep RDP session alive in background if running; just detach its surface
+    rdp_client_.set_native_window(nullptr);
+#endif
     active_mode_.store(ActiveDesktopMode::kMac);
 #ifdef __OHOS__
-    if (was_rdp && native_window_) {
+    if (native_window_) {
         // Re-bind surface so OH_VideoDecoder cleanly reclaims buffer geometry after RDP RGBA_8888
-        decoder_.stop();
+        if (was_rdp) {
+            decoder_.stop();
+        }
         decoder_.set_surface(native_window_, surf_w_, surf_h_);
     }
 #endif
@@ -71,14 +76,19 @@ bool AppController::connect(const ConnectConfig& in_cfg) {
     last_vdisp_h_ = target_h;
 
     bool dec_ok = decoder_.start(cfg.codec, cfg.width, cfg.height);
-    LOGI("connect host=%s codec=%d scale=%.2f vdisp=%d audio=%d surf=%ux%u target=%ux%u dec_ok=%d",
+    LOGI("connect host=%s codec=%d scale=%.2f vdisp=%d audio=%d surf=%ux%u target=%ux%u dec_ok=%d rdp_bg=%d",
          cfg.host.c_str(), static_cast<int>(cfg.codec), cfg.scale,
          cfg.use_virtual_display ? 1 : 0, cfg.enable_audio ? 1 : 0,
-         surf_w_, surf_h_, cfg.width, cfg.height, dec_ok ? 1 : 0);
+         surf_w_, surf_h_, cfg.width, cfg.height, dec_ok ? 1 : 0,
+         rdp_client_.is_running() ? 1 : 0);
 
+    client_.set_audio_muted(mac_user_muted_);
     return client_.start(
         cfg,
         [this](const AccessUnit& au) {
+            if (active_mode_.load() != ActiveDesktopMode::kMac) {
+                return;
+            }
             if (au.codec != active_codec_) {
                 active_codec_ = au.codec;
                 auto st = client_.stats();
@@ -94,9 +104,17 @@ bool AppController::connect(const ConnectConfig& in_cfg) {
 
 bool AppController::connect_rdp(const RdpConnectConfig& in_cfg) {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
-    client_.stop();
-    decoder_.stop();
+    // Keep Mac session alive in background if running; stop decoder & mute background audio
     active_mode_.store(ActiveDesktopMode::kRdp);
+    decoder_.stop();
+    if (client_.is_running()) {
+        client_.set_audio_muted(true);
+    }
+#ifdef __OHOS__
+    if (native_window_) {
+        rdp_client_.set_native_window(native_window_);
+    }
+#endif
 
     RdpConnectConfig cfg = in_cfg;
     if (cfg.width == 0 || cfg.height == 0) {
@@ -114,15 +132,81 @@ bool AppController::connect_rdp(const RdpConnectConfig& in_cfg) {
         cfg.width = std::max<uint32_t>(800, (static_cast<uint32_t>(std::lround(tw)) + 2u) & ~3u);
         cfg.height = std::max<uint32_t>(600, (static_cast<uint32_t>(std::lround(th)) + 2u) & ~3u);
     }
+    LOGI("connect_rdp host=%s:%d mac_bg=%d", cfg.host.c_str(), cfg.port, client_.is_running() ? 1 : 0);
     return rdp_client_.start(cfg);
 }
 
-void AppController::disconnect() {
+bool AppController::switch_session(ActiveDesktopMode mode) {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
-    client_.stop();
-    rdp_client_.stop();
-    decoder_.stop();
-    active_mode_.store(ActiveDesktopMode::kNone);
+    if (mode == ActiveDesktopMode::kMac) {
+        if (!client_.is_running()) return false;
+        if (active_mode_.load() == ActiveDesktopMode::kMac) return true;
+#ifdef __OHOS__
+        rdp_client_.set_native_window(nullptr);
+#endif
+        active_mode_.store(ActiveDesktopMode::kMac);
+#ifdef __OHOS__
+        if (native_window_) {
+            decoder_.stop();
+            decoder_.set_surface(native_window_, surf_w_, surf_h_);
+            auto st = client_.stats();
+            uint32_t w = st.canvas_w > 0 ? st.canvas_w : surf_w_;
+            uint32_t h = st.canvas_h > 0 ? st.canvas_h : surf_h_;
+            decoder_.start(active_codec_, w, h);
+        }
+#endif
+        client_.set_audio_muted(mac_user_muted_);
+        client_.request_keyframe();
+        LOGI("switch_session -> Mac (instant)");
+        return true;
+    }
+    if (mode == ActiveDesktopMode::kRdp) {
+        if (!rdp_client_.is_running()) return false;
+        if (active_mode_.load() == ActiveDesktopMode::kRdp) return true;
+        active_mode_.store(ActiveDesktopMode::kRdp);
+        decoder_.stop();
+        if (client_.is_running()) {
+            client_.set_audio_muted(true);
+        }
+#ifdef __OHOS__
+        if (native_window_) {
+            rdp_client_.set_native_window(native_window_);
+        }
+#endif
+        rdp_client_.request_refresh();
+        LOGI("switch_session -> RDP (instant)");
+        return true;
+    }
+    return false;
+}
+
+void AppController::disconnect() {
+    disconnect_mode(ActiveDesktopMode::kNone);
+}
+
+void AppController::disconnect_mode(ActiveDesktopMode mode) {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    if (mode == ActiveDesktopMode::kNone) {
+        client_.stop();
+        rdp_client_.stop();
+        decoder_.stop();
+        active_mode_.store(ActiveDesktopMode::kNone);
+        return;
+    }
+    if (mode == ActiveDesktopMode::kMac) {
+        client_.stop();
+        if (active_mode_.load() == ActiveDesktopMode::kMac) {
+            decoder_.stop();
+            active_mode_.store(ActiveDesktopMode::kNone);
+        }
+        return;
+    }
+    if (mode == ActiveDesktopMode::kRdp) {
+        rdp_client_.stop();
+        if (active_mode_.load() == ActiveDesktopMode::kRdp) {
+            active_mode_.store(ActiveDesktopMode::kNone);
+        }
+    }
 }
 
 void AppController::send_pointer(float nx, float ny, uint8_t buttons) {
@@ -189,8 +273,20 @@ void AppController::send_clipboard(const std::string& text) {
     }
 }
 
+bool AppController::send_clipboard_image_fd(int local_fd) {
+    return client_.send_clipboard_image_fd(local_fd);
+}
+
 std::string AppController::get_server_clipboard() {
     return client_.get_server_clipboard();
+}
+
+AppleHpClient::ClipboardImageInfo AppController::get_server_clipboard_image_info() {
+    return client_.get_server_clipboard_image_info();
+}
+
+bool AppController::save_server_clipboard_image_fd(int local_fd) {
+    return client_.save_server_clipboard_image_fd(local_fd);
 }
 
 void AppController::request_keyframe() {
@@ -202,7 +298,10 @@ void AppController::request_keyframe() {
 }
 
 void AppController::set_audio_muted(bool muted) {
-    client_.set_audio_muted(muted);
+    mac_user_muted_ = muted;
+    if (active_mode_.load() == ActiveDesktopMode::kMac) {
+        client_.set_audio_muted(muted);
+    }
 }
 
 SessionStats AppController::get_stats() {
@@ -259,8 +358,16 @@ void AppController::on_surface_created(OH_NativeXComponent* xcomp, void* window)
     surf_w_ = static_cast<uint32_t>(w);
     surf_h_ = static_cast<uint32_t>(h);
     native_window_ = static_cast<OHNativeWindow*>(window);
-    decoder_.set_surface(native_window_, surf_w_, surf_h_);
-    rdp_client_.set_native_window(native_window_);
+    auto mode = active_mode_.load();
+    if (mode == ActiveDesktopMode::kRdp) {
+        rdp_client_.set_native_window(native_window_);
+        rdp_client_.request_refresh();
+    } else if (mode == ActiveDesktopMode::kMac) {
+        decoder_.set_surface(native_window_, surf_w_, surf_h_);
+    } else {
+        decoder_.set_surface(native_window_, surf_w_, surf_h_);
+        rdp_client_.set_native_window(native_window_);
+    }
     LOGI("XComponent Surface created: %ux%u", surf_w_, surf_h_);
 }
 

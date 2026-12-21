@@ -329,8 +329,15 @@ bool AppleHpClient::tcp_recv_exact(uint8_t* data, size_t len) {
 bool AppleHpClient::send_encrypted(const std::vector<uint8_t>& msg) {
     std::lock_guard<std::mutex> lk(tx_mu_);
     if (!cipher_.initialized() || tcp_fd_ < 0) return false;
-    auto frame = cipher_.encrypt_message(msg.data(), msg.size());
-    return tcp_send_all(frame.data(), frame.size());
+    constexpr size_t kMaxRecord = 60000;
+    size_t off = 0;
+    while (off < msg.size()) {
+        size_t n = std::min<size_t>(kMaxRecord, msg.size() - off);
+        auto frame = cipher_.encrypt_message(msg.data() + off, n);
+        if (!tcp_send_all(frame.data(), frame.size())) return false;
+        off += n;
+    }
+    return true;
 }
 
 void AppleHpClient::enqueue_tx(TxOp op) {
@@ -593,6 +600,101 @@ void AppleHpClient::send_text_utf8(const std::string& text) {
             send_key_tap(0x01000000u | cp, 0);
         }
     }
+}
+
+bool AppleHpClient::send_clipboard_image_fd(int local_fd) {
+    if (!running_.load() || local_fd < 0) return false;
+    constexpr size_t kMaxImageBytes = 12 * 1024 * 1024;
+    std::vector<uint8_t> img;
+    uint8_t buf[32768];
+    while (img.size() < kMaxImageBytes) {
+        ssize_t n = ::read(local_fd, buf, std::min<size_t>(sizeof(buf), kMaxImageBytes - img.size()));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) break;
+        img.insert(img.end(), buf, buf + n);
+    }
+    if (img.size() < 8) return false;
+
+    const char* uti = "public.jpeg";
+    if (img[0] == 0x89 && img[1] == 0x50 && img[2] == 0x4E && img[3] == 0x47) {
+        uti = "public.png";
+    } else if (img[0] == 0xFF && img[1] == 0xD8 && img[2] == 0xFF) {
+        uti = "public.jpeg";
+    } else if ((img[0] == 'I' && img[1] == 'I' && img[2] == 0x2A && img[3] == 0x00) ||
+               (img[0] == 'M' && img[1] == 'M' && img[2] == 0x00 && img[3] == 0x2A)) {
+        uti = "public.tiff";
+    }
+    uint32_t uti_len = static_cast<uint32_t>(std::strlen(uti));
+
+    std::vector<uint8_t> inner;
+    inner.reserve(20 + uti_len + img.size());
+    push_be32(inner, 1);       // item_count
+    push_be32(inner, uti_len);
+    inner.insert(inner.end(), uti, uti + uti_len);
+    push_be32(inner, 0);       // reserved
+    push_be32(inner, 0);       // alias_count
+    push_be32(inner, static_cast<uint32_t>(img.size()));
+    inner.insert(inner.end(), img.begin(), img.end());
+
+    z_stream zs{};
+    if (deflateInit(&zs, Z_BEST_SPEED) != Z_OK) return false;
+    std::vector<uint8_t> comp(compressBound(static_cast<uLong>(inner.size())) + 64);
+    zs.next_in = inner.data();
+    zs.avail_in = static_cast<uInt>(inner.size());
+    zs.next_out = comp.data();
+    zs.avail_out = static_cast<uInt>(comp.size());
+    int ret = deflate(&zs, Z_FINISH);
+    size_t comp_len = zs.total_out;
+    deflateEnd(&zs);
+    if (ret != Z_STREAM_END || comp_len == 0) return false;
+    comp.resize(comp_len);
+
+    std::vector<uint8_t> msg;
+    msg.reserve(16 + comp.size());
+    msg.push_back(0x1F); // Apple HandleViewerClipboardSend
+    msg.push_back(0x00);
+    msg.push_back(0x00); // promise = 0 (full data)
+    msg.push_back(0x00);
+    push_be32(msg, 0);
+    push_be32(msg, static_cast<uint32_t>(inner.size()));
+    push_be32(msg, static_cast<uint32_t>(comp.size()));
+    msg.insert(msg.end(), comp.begin(), comp.end());
+    DIAG_LOG("MacShareClient", "0x1F image send uti=%s raw=%zu comp=%zu", uti, img.size(), comp.size());
+    send_encrypted_async(std::move(msg));
+    return true;
+}
+
+AppleHpClient::ClipboardImageInfo AppleHpClient::get_server_clipboard_image_info() const {
+    std::lock_guard<std::mutex> lk(clip_mu_);
+    ClipboardImageInfo info;
+    info.size = server_clipboard_image_.size();
+    info.ext = server_clipboard_image_ext_;
+    info.rev = server_clipboard_image_rev_;
+    return info;
+}
+
+bool AppleHpClient::save_server_clipboard_image_fd(int local_fd) const {
+    if (local_fd < 0) return false;
+    std::vector<uint8_t> copy;
+    {
+        std::lock_guard<std::mutex> lk(clip_mu_);
+        copy = server_clipboard_image_;
+    }
+    if (copy.empty()) return false;
+    size_t off = 0;
+    while (off < copy.size()) {
+        ssize_t w = ::write(local_fd, copy.data() + off, copy.size() - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        off += static_cast<size_t>(w);
+    }
+    return true;
 }
 
 std::string AppleHpClient::get_server_clipboard() const {
@@ -986,6 +1088,73 @@ void AppleHpClient::run_session() {
 
     // Keep draining TCP encrypted control messages so server doesn't stall
     uint8_t buf[4096];
+    std::vector<uint8_t> pending_0x1f;
+    size_t expected_0x1f_total = 0;
+
+    auto handle_0x1f_full = [&](const uint8_t* data, size_t len) {
+        if (len < 16) return;
+        uint32_t uncomp = read_be32(data + 8);
+        uint32_t comp_sz = read_be32(data + 12);
+        if (uncomp == 0 || uncomp > 20u * 1024u * 1024u || 16u + comp_sz > len) return;
+        z_stream zs{};
+        if (inflateInit(&zs) != Z_OK) return;
+        std::vector<uint8_t> dec(uncomp + 64);
+        zs.next_in = const_cast<Bytef*>(data + 16);
+        zs.avail_in = static_cast<uInt>(comp_sz);
+        zs.next_out = dec.data();
+        zs.avail_out = static_cast<uInt>(dec.size());
+        inflate(&zs, Z_FINISH);
+        size_t got = zs.total_out;
+        inflateEnd(&zs);
+        if (got < 4) return;
+
+        size_t p = 0;
+        uint32_t count = read_be32(dec.data()); p += 4;
+        bool got_png = false;
+        std::vector<uint8_t> best_img;
+        std::string best_ext;
+
+        for (uint32_t i = 0; i < count && p + 4 <= got; ++i) {
+            uint32_t nlen = read_be32(dec.data() + p); p += 4;
+            if (p + nlen + 12 > got) break;
+            std::string uti(reinterpret_cast<const char*>(dec.data() + p), nlen);
+            p += nlen;
+            p += 4; // reserved
+            uint32_t aliases = read_be32(dec.data() + p); p += 4;
+            uint32_t dlen = read_be32(dec.data() + p); p += 4;
+            if (p + dlen > got) break;
+            if (uti == "public.utf8-plain-text" && dlen > 0) {
+                std::lock_guard<std::mutex> lk(clip_mu_);
+                server_clipboard_.assign(reinterpret_cast<const char*>(dec.data() + p), dlen);
+            } else if (uti == "public.png" && dlen > 0) {
+                best_img.assign(dec.data() + p, dec.data() + p + dlen);
+                best_ext = "png";
+                got_png = true;
+            } else if (!got_png && uti == "public.jpeg" && dlen > 0) {
+                best_img.assign(dec.data() + p, dec.data() + p + dlen);
+                best_ext = "jpg";
+            } else if (!got_png && best_img.empty() && uti == "public.tiff" && dlen > 0) {
+                best_img.assign(dec.data() + p, dec.data() + p + dlen);
+                best_ext = "tiff";
+            }
+            p += dlen;
+            for (uint32_t a = 0; a < aliases && p + 4 <= got; ++a) {
+                uint32_t alen = read_be32(dec.data() + p); p += 4;
+                if (p + alen > got) { p = got; break; }
+                p += alen;
+            }
+        }
+        if (!best_img.empty()) {
+            std::lock_guard<std::mutex> lk(clip_mu_);
+            server_clipboard_image_ = std::move(best_img);
+            server_clipboard_image_ext_ = best_ext;
+            server_clipboard_image_rev_++;
+            DIAG_LOG("MacShareClient", "0x1F image recv ext=%s bytes=%zu rev=%u",
+                     server_clipboard_image_ext_.c_str(), server_clipboard_image_.size(),
+                     server_clipboard_image_rev_);
+        }
+    };
+
     while (running_.load()) {
         ssize_t n = ::recv(tcp_fd_, buf, sizeof(buf), 0);
         if (n < 0) {
@@ -996,6 +1165,18 @@ void AppleHpClient::run_session() {
         std::vector<std::vector<uint8_t>> msgs;
         if (!cipher_.feed_ciphertext(buf, static_cast<size_t>(n), msgs)) break;
         for (const auto& m : msgs) {
+            if (expected_0x1f_total > 0) {
+                pending_0x1f.insert(pending_0x1f.end(), m.begin(), m.end());
+                if (pending_0x1f.size() >= expected_0x1f_total) {
+                    handle_0x1f_full(pending_0x1f.data(), expected_0x1f_total);
+                    pending_0x1f.clear();
+                    expected_0x1f_total = 0;
+                } else if (pending_0x1f.size() > 20u * 1024u * 1024u) {
+                    pending_0x1f.clear();
+                    expected_0x1f_total = 0;
+                }
+                continue;
+            }
             if (m.size() >= 8 && m[0] == 0x03) {
                 // Standard RFB ServerCutText
                 uint32_t clen = read_be32(m.data() + 4);
@@ -1004,45 +1185,15 @@ void AppleHpClient::run_session() {
                     server_clipboard_.assign(reinterpret_cast<const char*>(m.data() + 8), clen);
                 }
             } else if (m.size() >= 16 && m[0] == 0x1F && m[2] == 0) {
-                // Apple 0x1f rich UTF-8 clipboard push
+                // Apple 0x1f rich clipboard push (text + images, single or multi-record)
                 uint32_t uncomp = read_be32(m.data() + 8);
                 uint32_t comp_sz = read_be32(m.data() + 12);
-                if (uncomp > 0 && uncomp <= 262144 && 16 + comp_sz <= m.size()) {
-                    z_stream zs{};
-                    if (inflateInit(&zs) == Z_OK) {
-                        std::vector<uint8_t> dec(uncomp + 64);
-                        zs.next_in = const_cast<Bytef*>(m.data() + 16);
-                        zs.avail_in = static_cast<uInt>(comp_sz);
-                        zs.next_out = dec.data();
-                        zs.avail_out = static_cast<uInt>(dec.size());
-                        inflate(&zs, Z_SYNC_FLUSH);
-                        size_t got = zs.total_out;
-                        inflateEnd(&zs);
-                        if (got >= 4) {
-                            size_t p = 0;
-                            uint32_t count = read_be32(dec.data()); p += 4;
-                            for (uint32_t i = 0; i < count && p + 4 <= got; ++i) {
-                                uint32_t nlen = read_be32(dec.data() + p); p += 4;
-                                if (p + nlen + 12 > got) break;
-                                std::string uti(reinterpret_cast<const char*>(dec.data() + p), nlen);
-                                p += nlen;
-                                p += 4; // reserved
-                                uint32_t aliases = read_be32(dec.data() + p); p += 4;
-                                uint32_t dlen = read_be32(dec.data() + p); p += 4;
-                                if (p + dlen > got) break;
-                                if (uti == "public.utf8-plain-text" && dlen > 0) {
-                                    std::lock_guard<std::mutex> lk(clip_mu_);
-                                    server_clipboard_.assign(reinterpret_cast<const char*>(dec.data() + p), dlen);
-                                    break;
-                                }
-                                p += dlen;
-                                for (uint32_t a = 0; a < aliases && p + 4 <= got; ++a) {
-                                    uint32_t alen = read_be32(dec.data() + p); p += 4;
-                                    if (p + alen > got) { p = got; break; }
-                                    p += alen;
-                                }
-                            }
-                        }
+                if (uncomp > 0 && uncomp <= 20u * 1024u * 1024u && comp_sz <= 20u * 1024u * 1024u) {
+                    if (16u + comp_sz <= m.size()) {
+                        handle_0x1f_full(m.data(), m.size());
+                    } else {
+                        pending_0x1f.assign(m.begin(), m.end());
+                        expected_0x1f_total = 16u + comp_sz;
                     }
                 }
             }

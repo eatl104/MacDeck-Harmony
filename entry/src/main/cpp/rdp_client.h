@@ -81,6 +81,7 @@ public:
     void request_refresh();
 
     RdpSessionStats stats() const;
+    bool is_running() const { return running_.load(); }
     uint64_t decoded_frames() const { return frames_.load(); }
 
     // Called from FreeRDP C callbacks

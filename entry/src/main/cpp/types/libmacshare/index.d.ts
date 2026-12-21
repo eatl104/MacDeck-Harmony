@@ -38,7 +38,20 @@ export const connectRdp: (
   expectedFingerprint?: string
 ) => boolean;
 
+export interface AliveSessions {
+  mac: boolean;
+  rdp: boolean;
+  ssh: boolean;
+  active: string;
+}
+
+export const switchSession: (mode: 'mac' | 'rdp') => boolean;
+
 export const disconnect: () => void;
+
+export const disconnectMode: (mode: 'mac' | 'rdp' | 'all') => void;
+
+export const getAliveSessions: () => AliveSessions;
 
 export const sendPointer: (nx: number, ny: number, buttons: number) => void;
 
@@ -54,7 +67,19 @@ export const sendText: (text: string) => void;
 
 export const sendClipboard: (text: string) => void;
 
+export const sendClipboardImageFd: (localFd: number) => boolean;
+
 export const getServerClipboard: () => string;
+
+export interface ClipboardImageInfo {
+  size: number;
+  ext: string;
+  rev: number;
+}
+
+export const getServerClipboardImageInfo: () => ClipboardImageInfo;
+
+export const saveServerClipboardImageFd: (localFd: number) => boolean;
 
 export const getLogs: () => string;
 
@@ -91,3 +116,44 @@ export const sshResize: (cols: number, rows: number) => boolean;
 export const sshPollOutput: () => string;
 
 export const sshGetStatus: () => SshStatus;
+
+export interface SftpEntry {
+  name: string;
+  isDir: boolean;
+  size: number;
+  mtime: number;
+}
+
+export interface SftpStatus {
+  running: boolean;
+  connected: boolean;
+  busy: boolean;
+  state: string;
+  lastError: string;
+  currentPath: string;
+  homePath: string;
+  transferOp: string;
+  transferName: string;
+  transferredBytes: number;
+  totalBytes: number;
+  revision: number;
+  entries: SftpEntry[];
+}
+
+export const sftpConnect: (host: string, port: number, username: string, password: string) => boolean;
+
+export const sftpDisconnect: () => void;
+
+export const sftpListDir: (path: string) => boolean;
+
+export const sftpUploadFd: (localFd: number, remotePath: string, displayName: string, totalSize: number) => boolean;
+
+export const sftpDownloadFd: (remotePath: string, localFd: number, displayName: string) => boolean;
+
+export const sftpMkdir: (remotePath: string) => boolean;
+
+export const sftpRemove: (remotePath: string, isDir: boolean) => boolean;
+
+export const sftpCancel: () => void;
+
+export const sftpGetStatus: () => SftpStatus;

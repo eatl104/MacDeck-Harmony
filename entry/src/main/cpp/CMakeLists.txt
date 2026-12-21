@@ -19,6 +19,7 @@ add_library(macshare SHARED
     audio_player.cpp
     apple_hp_client.cpp
     ssh_client.cpp
+    sftp_client.cpp
     rdp_client.cpp
     hw_decoder.cpp
     xcomponent_bridge.cpp
@@ -37,6 +38,20 @@ target_compile_options(macshare PRIVATE -O3)
 target_link_libraries(macshare PUBLIC
     fdk-aac
     "${RDP_PREBUILT_DIR}/lib/libfreerdp-client2.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/librdpdr-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libdrive-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libcliprdr-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libdrdynvc-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libdisp-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/librdpgfx-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/librdpei-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libainput-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libecho-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libencomsp-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libgeometry-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/librail-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/librdp2tcp-client.a"
+    "${RDP_PREBUILT_DIR}/lib/freerdp2/libremdesk-client.a"
     "${RDP_PREBUILT_DIR}/lib/libfreerdp2.a"
     "${RDP_PREBUILT_DIR}/lib/libwinpr2.a"
     "${RDP_PREBUILT_DIR}/lib/libssl.a"

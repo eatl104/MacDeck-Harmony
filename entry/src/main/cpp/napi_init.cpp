@@ -1,5 +1,6 @@
 #include "xcomponent_bridge.h"
 #include "debug_log.h"
+#include "sftp_client.h"
 #include "ssh_client.h"
 
 #include <napi/native_api.h>
@@ -7,6 +8,8 @@
 #include <string>
 
 namespace {
+
+macshare::SshClient& ssh_singleton();
 
 std::string get_utf8(napi_env env, napi_value val) {
     size_t len = 0;
@@ -98,6 +101,63 @@ napi_value NapiDisconnect(napi_env env, napi_callback_info /*info*/) {
     napi_value undef;
     napi_get_undefined(env, &undef);
     return undef;
+}
+
+napi_value NapiDisconnectMode(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    macshare::ActiveDesktopMode mode = macshare::ActiveDesktopMode::kNone;
+    if (argc >= 1) {
+        std::string m = get_utf8(env, args[0]);
+        if (m == "mac") mode = macshare::ActiveDesktopMode::kMac;
+        else if (m == "rdp") mode = macshare::ActiveDesktopMode::kRdp;
+    }
+    macshare::AppController::instance().disconnect_mode(mode);
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value NapiSwitchSession(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool ok = false;
+    if (argc >= 1) {
+        std::string m = get_utf8(env, args[0]);
+        if (m == "mac") {
+            ok = macshare::AppController::instance().switch_session(macshare::ActiveDesktopMode::kMac);
+        } else if (m == "rdp") {
+            ok = macshare::AppController::instance().switch_session(macshare::ActiveDesktopMode::kRdp);
+        }
+    }
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value NapiGetAliveSessions(napi_env env, napi_callback_info /*info*/) {
+    auto& ctrl = macshare::AppController::instance();
+    bool mac_run = ctrl.is_mac_running();
+    bool rdp_run = ctrl.is_rdp_running();
+    bool ssh_run = ssh_singleton().status().running;
+    auto am = ctrl.active_mode();
+    const char* active_str = (am == macshare::ActiveDesktopMode::kMac) ? "mac"
+        : (am == macshare::ActiveDesktopMode::kRdp) ? "rdp" : "none";
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    napi_value nv_mac, nv_rdp, nv_ssh, nv_act;
+    napi_get_boolean(env, mac_run, &nv_mac);
+    napi_get_boolean(env, rdp_run, &nv_rdp);
+    napi_get_boolean(env, ssh_run, &nv_ssh);
+    napi_create_string_utf8(env, active_str, NAPI_AUTO_LENGTH, &nv_act);
+    napi_set_named_property(env, obj, "mac", nv_mac);
+    napi_set_named_property(env, obj, "rdp", nv_rdp);
+    napi_set_named_property(env, obj, "ssh", nv_ssh);
+    napi_set_named_property(env, obj, "active", nv_act);
+    return obj;
 }
 
 napi_value NapiSendPointer(napi_env env, napi_callback_info info) {
@@ -205,6 +265,43 @@ napi_value NapiSendClipboard(napi_env env, napi_callback_info info) {
     napi_value undef;
     napi_get_undefined(env, &undef);
     return undef;
+}
+
+napi_value NapiSendClipboardImageFd(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t fd = -1;
+    if (argc >= 1) napi_get_value_int32(env, args[0], &fd);
+    bool ok = (fd >= 0) && macshare::AppController::instance().send_clipboard_image_fd(fd);
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value NapiGetServerClipboardImageInfo(napi_env env, napi_callback_info /*info*/) {
+    auto info = macshare::AppController::instance().get_server_clipboard_image_info();
+    napi_value obj, nv_sz, nv_ext, nv_rev;
+    napi_create_object(env, &obj);
+    napi_create_double(env, static_cast<double>(info.size), &nv_sz);
+    napi_create_string_utf8(env, info.ext.c_str(), info.ext.size(), &nv_ext);
+    napi_create_uint32(env, info.rev, &nv_rev);
+    napi_set_named_property(env, obj, "size", nv_sz);
+    napi_set_named_property(env, obj, "ext", nv_ext);
+    napi_set_named_property(env, obj, "rev", nv_rev);
+    return obj;
+}
+
+napi_value NapiSaveServerClipboardImageFd(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t fd = -1;
+    if (argc >= 1) napi_get_value_int32(env, args[0], &fd);
+    bool ok = (fd >= 0) && macshare::AppController::instance().save_server_clipboard_image_fd(fd);
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
 }
 
 napi_value NapiGetServerClipboard(napi_env env, napi_callback_info /*info*/) {
@@ -374,6 +471,162 @@ napi_value NapiSshGetStatus(napi_env env, napi_callback_info /*info*/) {
     return obj;
 }
 
+macshare::SftpClient& sftp_singleton() {
+    static macshare::SftpClient inst;
+    return inst;
+}
+
+napi_value NapiSftpConnect(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string host, user, pass;
+    int32_t port = 22;
+    if (argc >= 1) host = get_utf8(env, args[0]);
+    if (argc >= 2) napi_get_value_int32(env, args[1], &port);
+    if (argc >= 3) user = get_utf8(env, args[2]);
+    if (argc >= 4) pass = get_utf8(env, args[3]);
+    bool ok = sftp_singleton().connect(host, port, user, pass);
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value NapiSftpDisconnect(napi_env env, napi_callback_info /*info*/) {
+    sftp_singleton().disconnect();
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value NapiSftpListDir(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string path = (argc >= 1) ? get_utf8(env, args[0]) : ".";
+    bool ok = sftp_singleton().list_dir(path);
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value NapiSftpUploadFd(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t fd = -1;
+    std::string remote_path, display_name;
+    double total_size = 0;
+    if (argc >= 1) napi_get_value_int32(env, args[0], &fd);
+    if (argc >= 2) remote_path = get_utf8(env, args[1]);
+    if (argc >= 3) display_name = get_utf8(env, args[2]);
+    if (argc >= 4) napi_get_value_double(env, args[3], &total_size);
+    bool ok = sftp_singleton().upload_fd(
+        fd, remote_path, display_name,
+        total_size > 0 ? static_cast<uint64_t>(total_size) : 0);
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value NapiSftpDownloadFd(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string remote_path, display_name;
+    int32_t fd = -1;
+    if (argc >= 1) remote_path = get_utf8(env, args[0]);
+    if (argc >= 2) napi_get_value_int32(env, args[1], &fd);
+    if (argc >= 3) display_name = get_utf8(env, args[2]);
+    bool ok = sftp_singleton().download_fd(remote_path, fd, display_name);
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value NapiSftpMkdir(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string path = (argc >= 1) ? get_utf8(env, args[0]) : "";
+    bool ok = !path.empty() && sftp_singleton().mkdir(path);
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value NapiSftpRemove(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string path = (argc >= 1) ? get_utf8(env, args[0]) : "";
+    bool is_dir = false;
+    if (argc >= 2) napi_get_value_bool(env, args[1], &is_dir);
+    bool ok = !path.empty() && sftp_singleton().remove_entry(path, is_dir);
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value NapiSftpCancel(napi_env env, napi_callback_info /*info*/) {
+    sftp_singleton().cancel_transfer();
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value NapiSftpGetStatus(napi_env env, napi_callback_info /*info*/) {
+    auto st = sftp_singleton().status();
+    napi_value obj;
+    napi_create_object(env, &obj);
+
+    napi_value nv_run, nv_conn, nv_busy, nv_state, nv_err, nv_cur, nv_home;
+    napi_value nv_op, nv_tname, nv_tx, nv_tot, nv_rev, nv_arr;
+    napi_get_boolean(env, st.running, &nv_run);
+    napi_get_boolean(env, st.connected, &nv_conn);
+    napi_get_boolean(env, st.busy, &nv_busy);
+    napi_create_string_utf8(env, st.state.c_str(), st.state.size(), &nv_state);
+    napi_create_string_utf8(env, st.last_error.c_str(), st.last_error.size(), &nv_err);
+    napi_create_string_utf8(env, st.current_path.c_str(), st.current_path.size(), &nv_cur);
+    napi_create_string_utf8(env, st.home_path.c_str(), st.home_path.size(), &nv_home);
+    napi_create_string_utf8(env, st.transfer_op.c_str(), st.transfer_op.size(), &nv_op);
+    napi_create_string_utf8(env, st.transfer_name.c_str(), st.transfer_name.size(), &nv_tname);
+    napi_create_double(env, static_cast<double>(st.transferred_bytes), &nv_tx);
+    napi_create_double(env, static_cast<double>(st.total_bytes), &nv_tot);
+    napi_create_uint32(env, st.revision, &nv_rev);
+
+    napi_create_array_with_length(env, st.entries.size(), &nv_arr);
+    for (size_t i = 0; i < st.entries.size(); ++i) {
+        const auto& e = st.entries[i];
+        napi_value item, n_name, n_dir, n_size, n_mtime;
+        napi_create_object(env, &item);
+        napi_create_string_utf8(env, e.name.c_str(), e.name.size(), &n_name);
+        napi_get_boolean(env, e.is_dir, &n_dir);
+        napi_create_double(env, static_cast<double>(e.size), &n_size);
+        napi_create_uint32(env, e.mtime, &n_mtime);
+        napi_set_named_property(env, item, "name", n_name);
+        napi_set_named_property(env, item, "isDir", n_dir);
+        napi_set_named_property(env, item, "size", n_size);
+        napi_set_named_property(env, item, "mtime", n_mtime);
+        napi_set_element(env, nv_arr, static_cast<uint32_t>(i), item);
+    }
+
+    napi_set_named_property(env, obj, "running", nv_run);
+    napi_set_named_property(env, obj, "connected", nv_conn);
+    napi_set_named_property(env, obj, "busy", nv_busy);
+    napi_set_named_property(env, obj, "state", nv_state);
+    napi_set_named_property(env, obj, "lastError", nv_err);
+    napi_set_named_property(env, obj, "currentPath", nv_cur);
+    napi_set_named_property(env, obj, "homePath", nv_home);
+    napi_set_named_property(env, obj, "transferOp", nv_op);
+    napi_set_named_property(env, obj, "transferName", nv_tname);
+    napi_set_named_property(env, obj, "transferredBytes", nv_tx);
+    napi_set_named_property(env, obj, "totalBytes", nv_tot);
+    napi_set_named_property(env, obj, "revision", nv_rev);
+    napi_set_named_property(env, obj, "entries", nv_arr);
+    return obj;
+}
+
 } // namespace
 
 EXTERN_C_START
@@ -381,7 +634,10 @@ static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"connect", nullptr, NapiConnect, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"connectRdp", nullptr, NapiConnectRdp, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"switchSession", nullptr, NapiSwitchSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"disconnect", nullptr, NapiDisconnect, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"disconnectMode", nullptr, NapiDisconnectMode, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getAliveSessions", nullptr, NapiGetAliveSessions, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendPointer", nullptr, NapiSendPointer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendScroll", nullptr, NapiSendScroll, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"clickAtCursor", nullptr, NapiClickAtCursor, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -389,7 +645,10 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"sendKeyTap", nullptr, NapiSendKeyTap, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendText", nullptr, NapiSendText, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendClipboard", nullptr, NapiSendClipboard, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sendClipboardImageFd", nullptr, NapiSendClipboardImageFd, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getServerClipboard", nullptr, NapiGetServerClipboard, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getServerClipboardImageInfo", nullptr, NapiGetServerClipboardImageInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"saveServerClipboardImageFd", nullptr, NapiSaveServerClipboardImageFd, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getLogs", nullptr, NapiGetLogs, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"requestKeyframe", nullptr, NapiRequestKeyframe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setAudioMuted", nullptr, NapiSetAudioMuted, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -400,6 +659,15 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"sshResize", nullptr, NapiSshResize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sshPollOutput", nullptr, NapiSshPollOutput, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sshGetStatus", nullptr, NapiSshGetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpConnect", nullptr, NapiSftpConnect, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpDisconnect", nullptr, NapiSftpDisconnect, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpListDir", nullptr, NapiSftpListDir, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpUploadFd", nullptr, NapiSftpUploadFd, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpDownloadFd", nullptr, NapiSftpDownloadFd, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpMkdir", nullptr, NapiSftpMkdir, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpRemove", nullptr, NapiSftpRemove, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpCancel", nullptr, NapiSftpCancel, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sftpGetStatus", nullptr, NapiSftpGetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 
