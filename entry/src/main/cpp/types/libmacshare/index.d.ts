@@ -13,6 +13,7 @@ export interface SessionStats {
   decodedFrames: number;
   packetGaps: number;
   audioPackets: number;
+  certFingerprint: string;
 }
 
 export const connect: (
@@ -33,7 +34,8 @@ export const connectRdp: (
   password: string,
   domain?: string,
   width?: number,
-  height?: number
+  height?: number,
+  expectedFingerprint?: string
 ) => boolean;
 
 export const disconnect: () => void;
@@ -67,6 +69,7 @@ export interface SshStatus {
   connected: boolean;
   state: string;
   lastError: string;
+  hostFingerprint: string;
 }
 
 export const sshConnect: (
@@ -75,7 +78,8 @@ export const sshConnect: (
   username: string,
   password: string,
   cols?: number,
-  rows?: number
+  rows?: number,
+  expectedFingerprint?: string
 ) => boolean;
 
 export const sshDisconnect: () => void;

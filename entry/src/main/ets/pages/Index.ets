@@ -28,6 +28,7 @@ interface SshHostProfile {
   host: string;
   port: number;
   username: string;
+  fingerprint?: string;
 }
 
 interface RdpHostProfile {
@@ -36,6 +37,7 @@ interface RdpHostProfile {
   port: number;
   username: string;
   domain?: string;
+  fingerprint?: string;
 }
 
 interface SshQuickKey {
@@ -283,6 +285,8 @@ struct Index {
   @State toastText: string = '';
   @State fps: number = 0;
 
+  private activeRdpHostKey: string = '';
+  private activeSshHostKey: string = '';
   private pref: preferences.Preferences | null = null;
   private voiceInput: VoiceInputController = new VoiceInputController();
   private sshScroller: Scroller = new Scroller();
@@ -553,40 +557,40 @@ struct Index {
   }
 
   private saveHostPassword(host: string, username: string, password: string): void {
-    const key = `pw_fb_${username.trim()}@${host.trim()}`;
+    const legacyKey = `pw_fb_${username.trim()}@${host.trim()}`;
+    // Always purge any legacy plaintext fallback key from Preferences
+    if (this.pref) {
+      try {
+        this.pref.deleteSync(legacyKey);
+        this.pref.flush();
+      } catch (_e) {}
+    }
     if (!this.rememberPassword || !password) {
       SecureVault.deletePassword(host, username);
-      if (this.pref) {
-        try {
-          this.pref.deleteSync(key);
-          this.pref.flush();
-        } catch (_e) {}
-      }
       return;
     }
     const saved = SecureVault.savePassword(host, username, password);
-    if (this.pref) {
-      try {
-        if (saved) {
-          this.pref.deleteSync(key);
-        } else {
-          this.pref.putSync(key, password);
-        }
-        this.pref.flush();
-      } catch (_e) {}
+    if (!saved) {
+      this.showToast('系统加密保险箱写入失败，密码未保存');
     }
   }
 
   private loadHostPassword(host: string, username: string): string {
     if (!this.rememberPassword || !host.trim() || !username.trim()) return '';
-    const pw = SecureVault.loadPassword(host, username);
-    if (pw) return pw;
+    // Migrate & erase any legacy plaintext fallback if present
+    const legacyKey = `pw_fb_${username.trim()}@${host.trim()}`;
     if (this.pref) {
       try {
-        return this.pref.getSync(`pw_fb_${username.trim()}@${host.trim()}`, '') as string;
+        const legacyPw = this.pref.getSync(legacyKey, '') as string;
+        if (legacyPw) {
+          if (SecureVault.savePassword(host, username, legacyPw)) {
+            this.pref.deleteSync(legacyKey);
+            this.pref.flush();
+          }
+        }
       } catch (_e) {}
     }
-    return '';
+    return SecureVault.loadPassword(host, username);
   }
 
   private deleteHostPassword(host: string, username: string): void {
@@ -778,6 +782,7 @@ struct Index {
       this.videoAspect = this.screenW / this.screenH;
     }
     this.activeSessionKind = 'rdp';
+    this.activeRdpHostKey = `${item.username.trim()}@${item.host.trim()}:${item.port}`;
     const ok = macshare.connectRdp(
       item.host.trim(),
       item.port,
@@ -785,7 +790,8 @@ struct Index {
       password,
       item.domain ? item.domain.trim() : '',
       0,
-      0
+      0,
+      item.fingerprint ? item.fingerprint : ''
     );
     if (ok) {
       this.connected = true;
@@ -798,6 +804,82 @@ struct Index {
       this.startPolling();
     } else {
       this.showToast('启动 Windows RDP 连接失败');
+    }
+  }
+
+  private pinRdpFingerprint(fp: string): void {
+    if (!fp || !this.activeRdpHostKey) return;
+    let changed = false;
+    const nextList: RdpHostProfile[] = [];
+    for (let i = 0; i < this.rdpHosts.length; i++) {
+      const r = this.rdpHosts[i];
+      const key = `${r.username.trim()}@${r.host.trim()}:${r.port}`;
+      if (key === this.activeRdpHostKey && !r.fingerprint) {
+        nextList.push({
+          alias: r.alias,
+          host: r.host,
+          port: r.port,
+          username: r.username,
+          domain: r.domain,
+          fingerprint: fp
+        });
+        changed = true;
+      } else {
+        nextList.push(r);
+      }
+    }
+    if (changed) {
+      this.rdpHosts = nextList;
+      this.savePreferences();
+    }
+  }
+
+  private pinSshFingerprint(fp: string): void {
+    if (!fp || !this.activeSshHostKey) return;
+    let changed = false;
+    const nextList: SshHostProfile[] = [];
+    for (let i = 0; i < this.sshHosts.length; i++) {
+      const s = this.sshHosts[i];
+      const key = `${s.username.trim()}@${s.host.trim()}:${s.port}`;
+      if (key === this.activeSshHostKey && !s.fingerprint) {
+        nextList.push({
+          alias: s.alias,
+          host: s.host,
+          port: s.port,
+          username: s.username,
+          fingerprint: fp
+        });
+        changed = true;
+      } else {
+        nextList.push(s);
+      }
+    }
+    if (changed) {
+      this.sshHosts = nextList;
+      this.savePreferences();
+    }
+  }
+
+  private resetEditingHostFingerprint(): void {
+    if (this.editingHostIndex < 0) return;
+    if (this.formProtocol === 'rdp' && this.editingHostIndex < this.rdpHosts.length) {
+      const nextList = this.rdpHosts.slice();
+      const old = nextList[this.editingHostIndex];
+      nextList[this.editingHostIndex] = {
+        alias: old.alias, host: old.host, port: old.port, username: old.username, domain: old.domain
+      };
+      this.rdpHosts = nextList;
+      this.savePreferences();
+      this.showToast('已重置该 Windows 主机证书指纹');
+    } else if (this.formProtocol === 'ssh' && this.editingHostIndex < this.sshHosts.length) {
+      const nextList = this.sshHosts.slice();
+      const old = nextList[this.editingHostIndex];
+      nextList[this.editingHostIndex] = {
+        alias: old.alias, host: old.host, port: old.port, username: old.username
+      };
+      this.sshHosts = nextList;
+      this.savePreferences();
+      this.showToast('已重置该 SSH 主机密钥指纹');
     }
   }
 
@@ -838,12 +920,20 @@ struct Index {
     if (this.formProtocol === 'rdp') {
       const parsedPort = parseInt(this.formPort.trim(), 10);
       const port = (!isNaN(parsedPort) && parsedPort > 0 && parsedPort <= 65535) ? parsedPort : 3389;
+      let preservedFp: string | undefined = undefined;
+      if (this.editingHostIndex >= 0 && this.editingHostIndex < this.rdpHosts.length) {
+        const old = this.rdpHosts[this.editingHostIndex];
+        if (old.host === cleanHost && old.port === port) {
+          preservedFp = old.fingerprint;
+        }
+      }
       const newRdp: RdpHostProfile = {
         alias: cleanAlias,
         host: cleanHost,
         port: port,
         username: cleanUser,
-        domain: this.formDomain.trim()
+        domain: this.formDomain.trim(),
+        fingerprint: preservedFp
       };
       const nextRdp: RdpHostProfile[] = [];
       if (this.editingHostIndex >= 0 && this.editingHostIndex < this.rdpHosts.length) {
@@ -881,11 +971,19 @@ struct Index {
     if (this.formProtocol === 'ssh') {
       const parsedPort = parseInt(this.formPort.trim(), 10);
       const port = (!isNaN(parsedPort) && parsedPort > 0 && parsedPort <= 65535) ? parsedPort : 22;
+      let preservedFp: string | undefined = undefined;
+      if (this.editingHostIndex >= 0 && this.editingHostIndex < this.sshHosts.length) {
+        const old = this.sshHosts[this.editingHostIndex];
+        if (old.host === cleanHost && old.port === port) {
+          preservedFp = old.fingerprint;
+        }
+      }
       const newSsh: SshHostProfile = {
         alias: cleanAlias,
         host: cleanHost,
         port: port,
-        username: cleanUser
+        username: cleanUser,
+        fingerprint: preservedFp
       };
       const nextSsh: SshHostProfile[] = [];
       if (this.editingHostIndex >= 0 && this.editingHostIndex < this.sshHosts.length) {
@@ -1064,6 +1162,7 @@ struct Index {
   private doSshConnect(item: SshHostProfile, password: string): void {
     this.stopLanScan();
     this.stopSshPolling();
+    this.activeSshHostKey = `${item.username.trim()}@${item.host.trim()}:${item.port}`;
     this.sshTitle = `${item.username}@${item.host}:${item.port}`;
     this.sshStateText = '正在连接...';
     this.sshOutput = `正在连接 ${item.username}@${item.host}:${item.port} ...\n`;
@@ -1072,7 +1171,10 @@ struct Index {
     this.sshActive = true;
     const cols = this.calcSshCols();
     const rows = this.calcSshRows();
-    macshare.sshConnect(item.host, item.port, item.username, password, cols, rows);
+    macshare.sshConnect(
+      item.host, item.port, item.username, password, cols, rows,
+      item.fingerprint ? item.fingerprint : ''
+    );
     this.startSshPolling();
   }
 
@@ -1093,20 +1195,32 @@ struct Index {
         this.applyTerminalOutput(chunk);
       }
       const st: SshStatus = macshare.sshGetStatus();
-      this.sshConnected = st.connected;
+      if (this.sshConnected !== st.connected) {
+        this.sshConnected = st.connected;
+      }
       if (st.connected) {
-        this.sshStateText = '已连接';
+        if (st.hostFingerprint) {
+          this.pinSshFingerprint(st.hostFingerprint);
+        }
+        if (this.sshStateText !== '已连接') {
+          this.sshStateText = '已连接';
+        }
       } else if (st.running) {
-        this.sshStateText = st.state;
+        if (this.sshStateText !== st.state) {
+          this.sshStateText = st.state;
+        }
       } else {
-        this.sshStateText = st.lastError ? st.lastError : st.state;
+        const nextText = st.lastError ? st.lastError : st.state;
+        if (this.sshStateText !== nextText) {
+          this.sshStateText = nextText;
+        }
         if (st.lastError && this.sshOutput.indexOf(st.lastError) < 0) {
           this.sshOutput += `\n[${st.lastError}]\n`;
           this.scrollSshBottom();
         }
         this.stopSshPolling();
       }
-    }, 60);
+    }, 80);
   }
 
   private stopSshPolling(): void {
@@ -1680,6 +1794,9 @@ struct Index {
         this.fps = Math.round((st.decodedFrames - this.lastDecodedFrames) / dt);
         this.lastDecodedFrames = st.decodedFrames;
         this.lastPollTime = now;
+      }
+      if (st.state === 'Streaming RDP' && st.certFingerprint) {
+        this.pinRdpFingerprint(st.certFingerprint);
       }
       if ((st.state === 'Streaming 4:2:0' || st.state === 'Streaming RDP') && st.canvasW > 0 && st.canvasH > 0) {
         this.videoAspect = st.canvasW / st.canvasH;
@@ -3322,6 +3439,17 @@ struct Index {
             .backgroundColor('#F3F4F6')
             .onClick(() => this.saveHostFromModal(false))
 
+          if (this.editingHostIndex >= 0 && (this.formProtocol === 'rdp' || this.formProtocol === 'ssh')) {
+            Button('重置指纹')
+              .fontSize(13)
+              .height(38)
+              .layoutWeight(1)
+              .borderRadius(19)
+              .fontColor('#D97706')
+              .backgroundColor('#FEF3C7')
+              .onClick(() => this.resetEditingHostFingerprint())
+          }
+
           if (this.editingHostIndex >= 0) {
             Button('删除主机')
               .fontSize(13)
@@ -4239,10 +4367,12 @@ struct Index {
                   }
                 })
 
-              Button('读Mac')
-                .fontSize(11).height(34).padding({ left: 7, right: 7 })
-                .backgroundColor('#4B5563')
-                .onClick(() => this.pullMacClipboard())
+              if (this.activeSessionKind === 'mac') {
+                Button('读Mac')
+                  .fontSize(11).height(34).padding({ left: 7, right: 7 })
+                  .backgroundColor('#4B5563')
+                  .onClick(() => this.pullMacClipboard())
+              }
             }
             .width('100%')
 

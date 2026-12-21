@@ -45,6 +45,7 @@ struct SessionStats {
     uint64_t keyframes = 0;
     uint64_t packet_gaps = 0;
     uint64_t audio_packets = 0;
+    std::string cert_fingerprint;
 };
 
 class AppleHpClient {

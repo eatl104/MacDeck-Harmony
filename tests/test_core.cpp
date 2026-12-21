@@ -230,6 +230,15 @@ static void test_ssh_crypto() {
     sha256(reinterpret_cast<const uint8_t*>("abc"), 3, digest);
     assert(digest[0] == 0xba && digest[1] == 0x78 && digest[30] == 0x15 && digest[31] == 0xad);
 
+    // RFC 4231 Test Case 2: HMAC-SHA256("Jefe", "what do ya want for nothing?")
+    // = 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+    uint8_t mac[32];
+    const char* k = "Jefe";
+    const char* m = "what do ya want for nothing?";
+    hmac_sha256(reinterpret_cast<const uint8_t*>(k), std::strlen(k),
+                reinterpret_cast<const uint8_t*>(m), std::strlen(m), mac);
+    assert(mac[0] == 0x5b && mac[1] == 0xdc && mac[30] == 0x38 && mac[31] == 0x43);
+
     // X25519 ECDH symmetry: X25519(a, pub(b)) == X25519(b, pub(a))
     uint8_t priv_a[32], priv_b[32], pub_a[32], pub_b[32], sec_ab[32], sec_ba[32];
     assert(random_bytes(priv_a, 32));

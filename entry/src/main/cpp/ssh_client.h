@@ -3,6 +3,7 @@
 #include "crypto_primitives.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -16,6 +17,7 @@ struct SshStatus {
     bool connected = false;
     std::string state = "Idle";
     std::string last_error;
+    std::string host_fingerprint;
 };
 
 class SshClient {
@@ -25,7 +27,8 @@ public:
 
     bool start(const std::string& host, int port,
                const std::string& username, const std::string& password,
-               int cols = 80, int rows = 24);
+               int cols = 80, int rows = 24,
+               const std::string& expected_fingerprint = "");
     void stop();
 
     bool send_data(const std::string& data);
@@ -49,9 +52,10 @@ private:
 
     // Handshake & Auth
     bool exchange_banners();
-    bool perform_kex();
+    bool perform_kex(const std::vector<uint8_t>* pre_received_server_kex = nullptr);
     bool perform_auth();
     bool open_shell();
+    void clear_sensitive();
 
     std::vector<uint8_t> derive_key(const std::vector<uint8_t>& shared_k_mpint,
                                     const uint8_t hash_h[32],
@@ -62,6 +66,7 @@ private:
     int port_ = 22;
     std::string username_;
     std::string password_;
+    std::string expected_fingerprint_;
     int init_cols_ = 80;
     int init_rows_ = 24;
 
@@ -93,7 +98,9 @@ private:
     // Channel state
     uint32_t local_chan_ = 0;
     uint32_t remote_chan_ = 0;
-    std::atomic<uint32_t> remote_window_{0};
+    std::mutex win_mu_;
+    std::condition_variable win_cv_;
+    uint32_t remote_window_ = 0;
     uint32_t remote_max_pkt_ = 32768;
     uint32_t local_window_consumed_ = 0;
 
@@ -101,6 +108,7 @@ private:
     mutable std::mutex state_mu_;
     std::string state_ = "Idle";
     std::string last_error_;
+    std::string host_fingerprint_;
 
     std::mutex rx_mu_;
     std::string rx_output_;

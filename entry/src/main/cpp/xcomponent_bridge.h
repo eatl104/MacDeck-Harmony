@@ -52,6 +52,9 @@ private:
     HwVideoDecoder decoder_;
     std::atomic<ActiveDesktopMode> active_mode_{ActiveDesktopMode::kNone};
     std::mutex ctrl_mu_;
+#ifdef __OHOS__
+    OHNativeWindow* native_window_ = nullptr;
+#endif
     uint32_t surf_w_ = 1280;
     uint32_t surf_h_ = 720;
     uint32_t last_vdisp_w_ = 0;

@@ -52,6 +52,17 @@ clang++ -std=c++17 -O2 -Ientry/src/main/cpp \
   tests/test_core.cpp -lz -o /tmp/test_macshare && /tmp/test_macshare
 ```
 
+## 调试与重编第三方库
+
+- **UDP 调试日志接收**：在 App 设置页开启「UDP 调试日志」后，可在 Mac 端运行以下命令实时查看 C++ 内部诊断日志（默认端口 `15909`）：
+  ```bash
+  python3 tools/log_receiver.py
+  ```
+- **重新交叉编译 OpenSSL + FreeRDP 静态库**：仓库已内置 `arm64-v8a` 预编译静态库，如需升级或自行重新编译，可执行：
+  ```bash
+  bash tools/build_rdp_prebuilt.sh
+  ```
+
 ## License
 
 本项目建议采用 **Apache License 2.0** 开源发布（与所有内置第三方库完全兼容）。第三方依赖许可与声明详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

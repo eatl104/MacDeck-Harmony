@@ -2,11 +2,11 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "Apple High Performance Screen Sharing 4:2:0 HW Decode Test"
+      "value": "MacDeck: Native HarmonyOS multi-protocol remote desktop & SSH client"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "Mac Screen Share 4:2:0 Test"
+      "value": "MacDeck Remote Desktop (macOS Screen Sharing, Windows RDP, SSH)"
     },
     {
       "name": "EntryAbility_label",

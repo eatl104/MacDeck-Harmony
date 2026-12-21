@@ -1,7 +1,9 @@
 #include "ssh_client.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -18,7 +20,6 @@ namespace {
 // SSH-2 message type numbers (RFC 4251-4256)
 constexpr uint8_t MSG_DISCONNECT = 1;
 constexpr uint8_t MSG_IGNORE = 2;
-constexpr uint8_t MSG_UNIMPLEMENTED = 3;
 constexpr uint8_t MSG_DEBUG = 4;
 constexpr uint8_t MSG_SERVICE_REQUEST = 5;
 constexpr uint8_t MSG_SERVICE_ACCEPT = 6;
@@ -162,6 +163,24 @@ bool ct_equal(const uint8_t* a, const uint8_t* b, size_t n) {
     return diff == 0;
 }
 
+void secure_zero(void* p, size_t n) {
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    while (n--) *vp++ = 0;
+}
+
+std::string sha256_hex_fingerprint(const uint8_t* data, size_t len) {
+    uint8_t digest[32];
+    sha256(data, len, digest);
+    static const char kHex[] = "0123456789abcdef";
+    std::string out = "SHA256:";
+    out.reserve(7 + 64);
+    for (int i = 0; i < 32; ++i) {
+        out.push_back(kHex[(digest[i] >> 4) & 0x0F]);
+        out.push_back(kHex[digest[i] & 0x0F]);
+    }
+    return out;
+}
+
 } // namespace
 
 SshClient::SshClient() = default;
@@ -192,7 +211,15 @@ SshStatus SshClient::status() const {
     std::lock_guard<std::mutex> lk(state_mu_);
     st.state = state_;
     st.last_error = last_error_;
+    st.host_fingerprint = host_fingerprint_;
     return st;
+}
+
+void SshClient::clear_sensitive() {
+    if (!password_.empty()) {
+        secure_zero(&password_[0], password_.size());
+        password_.clear();
+    }
 }
 
 std::string SshClient::drain_output() {
@@ -204,12 +231,14 @@ std::string SshClient::drain_output() {
 
 bool SshClient::start(const std::string& host, int port,
                       const std::string& username, const std::string& password,
-                      int cols, int rows) {
+                      int cols, int rows,
+                      const std::string& expected_fingerprint) {
     stop();
     host_ = host;
     port_ = (port > 0 && port <= 65535) ? port : 22;
     username_ = username;
     password_ = password;
+    expected_fingerprint_ = expected_fingerprint;
     init_cols_ = cols > 10 ? cols : 80;
     init_rows_ = rows > 4 ? rows : 24;
 
@@ -217,6 +246,7 @@ bool SshClient::start(const std::string& host, int port,
         std::lock_guard<std::mutex> lk(state_mu_);
         state_ = "Connecting";
         last_error_.clear();
+        host_fingerprint_.clear();
     }
     {
         std::lock_guard<std::mutex> lk(rx_mu_);
@@ -234,7 +264,10 @@ bool SshClient::start(const std::string& host, int port,
     session_id_.clear();
     local_chan_ = 0;
     remote_chan_ = 0;
-    remote_window_.store(0);
+    {
+        std::lock_guard<std::mutex> lk(win_mu_);
+        remote_window_ = 0;
+    }
     local_window_consumed_ = 0;
 
     worker_ = std::thread(&SshClient::worker_loop, this);
@@ -243,6 +276,7 @@ bool SshClient::start(const std::string& host, int port,
 
 void SshClient::stop() {
     stop_req_.store(true);
+    win_cv_.notify_all();
     int fd = sock_.load();
     if (fd >= 0) {
         ::shutdown(fd, SHUT_RDWR);
@@ -256,6 +290,7 @@ void SshClient::stop() {
     }
     connected_.store(false);
     running_.store(false);
+    clear_sensitive();
 }
 
 bool SshClient::connect_tcp(const std::string& host, int port) {
@@ -488,8 +523,11 @@ std::vector<uint8_t> SshClient::derive_key(const std::vector<uint8_t>& shared_k_
     return out;
 }
 
-bool SshClient::perform_kex() {
-    set_state("KeyExchange");
+bool SshClient::perform_kex(const std::vector<uint8_t>* pre_received_server_kex) {
+    bool is_rekey = (pre_received_server_kex != nullptr);
+    if (!is_rekey) {
+        set_state("KeyExchange");
+    }
 
     const std::string kex_algos = "curve25519-sha256,curve25519-sha256@libssh.org";
     const std::string hostkey_algos = "ssh-ed25519,rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp256,ssh-rsa";
@@ -521,18 +559,22 @@ bool SshClient::perform_kex() {
         return false;
     }
 
-    // Receive server KEXINIT
+    // Receive server KEXINIT (or reuse the one already read during rekey)
     std::vector<uint8_t> server_kex;
-    while (true) {
-        if (!recv_packet(server_kex)) {
-            set_state("Error", "等待服务端 KEXINIT 失败");
+    if (is_rekey) {
+        server_kex = *pre_received_server_kex;
+    } else {
+        while (true) {
+            if (!recv_packet(server_kex)) {
+                set_state("Error", "等待服务端 KEXINIT 失败");
+                return false;
+            }
+            if (server_kex.empty()) continue;
+            if (server_kex[0] == MSG_KEXINIT) break;
+            if (server_kex[0] == MSG_IGNORE || server_kex[0] == MSG_DEBUG) continue;
+            set_state("Error", "KEX 阶段收到非预期消息");
             return false;
         }
-        if (server_kex.empty()) continue;
-        if (server_kex[0] == MSG_KEXINIT) break;
-        if (server_kex[0] == MSG_IGNORE || server_kex[0] == MSG_DEBUG) continue;
-        set_state("Error", "KEX 阶段收到非预期消息");
-        return false;
     }
 
     Reader sr{server_kex.data(), server_kex.size(), 1};
@@ -588,14 +630,26 @@ bool SshClient::perform_kex() {
     std::vector<uint8_t> host_key_blob;
     std::vector<uint8_t> srv_pub;
     std::vector<uint8_t> sig_blob;
-    if (!rr.bytes(host_key_blob) || !rr.bytes(srv_pub) || !rr.bytes(sig_blob) || srv_pub.size() != 32) {
+    if (!rr.bytes(host_key_blob) || !rr.bytes(srv_pub) || !rr.bytes(sig_blob) || srv_pub.size() != 32 || host_key_blob.empty()) {
         set_state("Error", "解析服务端密钥交换响应失败");
+        return false;
+    }
+
+    // Compute SHA-256 host key fingerprint and enforce TOFU pinning if provided
+    std::string fp = sha256_hex_fingerprint(host_key_blob.data(), host_key_blob.size());
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        host_fingerprint_ = fp;
+    }
+    if (!expected_fingerprint_.empty() && expected_fingerprint_ != fp) {
+        set_state("HostKeyMismatch", "SSH 主机密钥指纹已变更，可能存在中间人风险，已拒绝连接（可在编辑主机中重置指纹）");
         return false;
     }
 
     // Compute shared secret K = X25519(priv, srv_pub)
     uint8_t shared_raw[32];
     x25519(shared_raw, priv, srv_pub.data());
+    secure_zero(priv, sizeof(priv));
     uint8_t zero_chk = 0;
     for (int i = 0; i < 32; ++i) zero_chk |= shared_raw[i];
     if (zero_chk == 0) {
@@ -807,7 +861,11 @@ bool SshClient::open_shell() {
                 return false;
             }
             remote_chan_ = sender;
-            remote_window_.store(init_win);
+            {
+                std::lock_guard<std::mutex> lk(win_mu_);
+                remote_window_ = init_win;
+            }
+            win_cv_.notify_all();
             remote_max_pkt_ = max_pkt > 0 ? max_pkt : 32768;
             break;
         }
@@ -885,12 +943,18 @@ void SshClient::worker_loop() {
         perform_kex() &&
         perform_auth() &&
         open_shell()) {
+        // Erase password from RAM immediately once authentication succeeds
+        clear_sensitive();
         std::vector<uint8_t> pkt;
         while (!stop_req_.load()) {
             if (!recv_packet(pkt)) break;
             if (pkt.empty()) continue;
             uint8_t type = pkt[0];
-            if (type == MSG_CHANNEL_DATA) {
+            if (type == MSG_KEXINIT) {
+                // Support server-initiated mid-session rekey (OpenSSH rekeys every ~1GB / 1h)
+                if (!perform_kex(&pkt)) break;
+                continue;
+            } else if (type == MSG_CHANNEL_DATA) {
                 Reader dr{pkt.data(), pkt.size(), 1};
                 uint32_t ch = 0;
                 std::string d;
@@ -917,7 +981,11 @@ void SshClient::worker_loop() {
                 Reader wr{pkt.data(), pkt.size(), 1};
                 uint32_t ch = 0, add = 0;
                 if (wr.u32(ch) && wr.u32(add)) {
-                    remote_window_.fetch_add(add);
+                    {
+                        std::lock_guard<std::mutex> lk(win_mu_);
+                        remote_window_ += add;
+                    }
+                    win_cv_.notify_all();
                 }
             } else if (type == MSG_GLOBAL_REQUEST) {
                 Reader gr{pkt.data(), pkt.size(), 1};
@@ -933,12 +1001,14 @@ void SshClient::worker_loop() {
         }
     }
 
+    clear_sensitive();
     int fd = sock_.exchange(-1);
     if (fd >= 0) {
         ::close(fd);
     }
     connected_.store(false);
     running_.store(false);
+    win_cv_.notify_all();
     if (!stop_req_.load()) {
         std::lock_guard<std::mutex> lk(state_mu_);
         if (state_ == "Connected") {
@@ -952,7 +1022,18 @@ bool SshClient::send_data(const std::string& data) {
     size_t off = 0;
     size_t max_chunk = remote_max_pkt_ > 64 ? (remote_max_pkt_ - 64) : 16384;
     while (off < data.size()) {
-        size_t chunk = std::min(max_chunk, data.size() - off);
+        size_t chunk = 0;
+        {
+            std::unique_lock<std::mutex> lk(win_mu_);
+            if (!win_cv_.wait_for(lk, std::chrono::seconds(5), [&]() {
+                return stop_req_.load() || !connected_.load() || remote_window_ > 0;
+            })) {
+                return false;
+            }
+            if (stop_req_.load() || !connected_.load()) return false;
+            chunk = std::min({ max_chunk, data.size() - off, static_cast<size_t>(remote_window_) });
+            remote_window_ -= static_cast<uint32_t>(chunk);
+        }
         std::vector<uint8_t> pkt;
         pkt.push_back(MSG_CHANNEL_DATA);
         put_u32(pkt, remote_chan_);

@@ -46,8 +46,16 @@ void AppController::compute_target_dims(float scale, uint32_t& out_w, uint32_t& 
 
 bool AppController::connect(const ConnectConfig& in_cfg) {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
+    bool was_rdp = (active_mode_.load() == ActiveDesktopMode::kRdp);
     rdp_client_.stop();
     active_mode_.store(ActiveDesktopMode::kMac);
+#ifdef __OHOS__
+    if (was_rdp && native_window_) {
+        // Re-bind surface so OH_VideoDecoder cleanly reclaims buffer geometry after RDP RGBA_8888
+        decoder_.stop();
+        decoder_.set_surface(native_window_, surf_w_, surf_h_);
+    }
+#endif
     ConnectConfig cfg = in_cfg;
     active_codec_ = cfg.codec;
     active_scale_ = cfg.scale;
@@ -208,6 +216,7 @@ SessionStats AppController::get_stats() {
         st.payload_type = 200;
         st.state = r.state;
         st.last_error = r.last_error;
+        st.cert_fingerprint = r.cert_fingerprint;
         return st;
     }
     return client_.stats();
@@ -249,8 +258,9 @@ void AppController::on_surface_created(OH_NativeXComponent* xcomp, void* window)
     OH_NativeXComponent_GetXComponentSize(xcomp, window, &w, &h);
     surf_w_ = static_cast<uint32_t>(w);
     surf_h_ = static_cast<uint32_t>(h);
-    decoder_.set_surface(static_cast<OHNativeWindow*>(window), surf_w_, surf_h_);
-    rdp_client_.set_native_window(static_cast<OHNativeWindow*>(window));
+    native_window_ = static_cast<OHNativeWindow*>(window);
+    decoder_.set_surface(native_window_, surf_w_, surf_h_);
+    rdp_client_.set_native_window(native_window_);
     LOGI("XComponent Surface created: %ux%u", surf_w_, surf_h_);
 }
 
@@ -284,6 +294,7 @@ void AppController::on_surface_changed(OH_NativeXComponent* xcomp, void* window)
 }
 
 void AppController::on_surface_destroyed() {
+    native_window_ = nullptr;
     rdp_client_.set_native_window(nullptr);
     decoder_.stop();
     decoder_.set_surface(nullptr, 0, 0);

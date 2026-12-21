@@ -6,6 +6,7 @@
 #include <freerdp/input.h>
 #include <freerdp/settings.h>
 #include <freerdp/locale/keyboard.h>
+#include <winpr/handle.h>
 #include <winpr/ssl.h>
 #include <winpr/synch.h>
 #include <winpr/wlog.h>
@@ -20,6 +21,7 @@ extern "C" int ossl_legacy_provider_init(const OSSL_CORE_HANDLE* handle,
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -50,6 +52,14 @@ struct RdpScancode {
     uint16_t code;
     bool extended;
 };
+
+void secure_zero_str(std::string& s) {
+    if (!s.empty()) {
+        volatile char* p = &s[0];
+        for (size_t i = 0; i < s.size(); ++i) p[i] = 0;
+        s.clear();
+    }
+}
 
 // Map X11 keysym (from virtual keyboard) to Windows RDP PS/2 Set-1 scancode
 RdpScancode keysym_to_rdp_scancode(uint32_t ks) {
@@ -153,9 +163,6 @@ BOOL cb_pre_connect(freerdp* instance) {
     s->RemoteFxCodec = TRUE;
     s->NSCodec = TRUE;
     s->FrameMarkerCommandEnabled = TRUE;
-    s->IgnoreCertificate = TRUE;
-    s->AutoAcceptCertificate = TRUE;
-    s->TlsSecLevel = 0;
     return TRUE;
 }
 
@@ -212,18 +219,26 @@ void cb_post_disconnect(freerdp* instance) {
     }
 }
 
-DWORD cb_verify_cert_ex(freerdp* /*instance*/, const char* /*host*/, UINT16 /*port*/,
+DWORD cb_verify_cert_ex(freerdp* instance, const char* /*host*/, UINT16 /*port*/,
                         const char* /*common_name*/, const char* /*subject*/,
-                        const char* /*issuer*/, const char* /*fingerprint*/, DWORD /*flags*/) {
-    return 1; // Accept certificate for this session
+                        const char* /*issuer*/, const char* fingerprint, DWORD /*flags*/) {
+    auto* my = instance && instance->context ? reinterpret_cast<MyRdpContext*>(instance->context) : nullptr;
+    if (my && my->self) {
+        return my->self->on_verify_certificate(fingerprint) ? 1 : 0;
+    }
+    return 1;
 }
 
-DWORD cb_verify_changed_cert_ex(freerdp* /*instance*/, const char* /*host*/, UINT16 /*port*/,
+DWORD cb_verify_changed_cert_ex(freerdp* instance, const char* /*host*/, UINT16 /*port*/,
                                 const char* /*common_name*/, const char* /*subject*/,
-                                const char* /*issuer*/, const char* /*new_fp*/,
+                                const char* /*issuer*/, const char* new_fp,
                                 const char* /*old_subject*/, const char* /*old_issuer*/,
                                 const char* /*old_fp*/, DWORD /*flags*/) {
-    return 1; // Accept changed certificate for this session
+    auto* my = instance && instance->context ? reinterpret_cast<MyRdpContext*>(instance->context) : nullptr;
+    if (my && my->self) {
+        return my->self->on_verify_certificate(new_fp) ? 1 : 0;
+    }
+    return 1;
 }
 
 BOOL cb_authenticate(freerdp* /*instance*/, char** /*username*/, char** /*password*/, char** /*domain*/) {
@@ -268,12 +283,56 @@ std::vector<uint16_t> utf8_to_utf16(const std::string& s) {
     return out;
 }
 
+std::mutex g_wlog_mu;
+std::string g_last_wlog_err;
+
+BOOL cb_wlog_message(const wLogMessage* msg) {
+    if (!msg || !msg->TextString) return TRUE;
+#ifdef __OHOS__
+    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MacShareRDP",
+                 "[WLog %u] %{public}s", msg->Level, msg->TextString);
+#endif
+    if (msg->Level >= WLOG_ERROR) {
+        std::lock_guard<std::mutex> lk(g_wlog_mu);
+        g_last_wlog_err = msg->TextString;
+    }
+    return TRUE;
+}
+
+void init_freerdp_logging_and_ssl(int& def_ok, int& leg_ok) {
+    // OpenSSL 3.0.15 static build: explicitly register built-in legacy provider for MD4 (NTLMv2)
+    OSSL_PROVIDER_add_builtin(nullptr, "legacy", ossl_legacy_provider_init);
+    OSSL_PROVIDER* def_p = OSSL_PROVIDER_load(nullptr, "default");
+    OSSL_PROVIDER* leg_p = OSSL_PROVIDER_load(nullptr, "legacy");
+    def_ok = def_p ? 1 : 0;
+    leg_ok = leg_p ? 1 : 0;
+    winpr_InitializeSSL(WINPR_SSL_INIT_DEFAULT);
+
+    wLog* root = WLog_GetRoot();
+    if (root) {
+        WLog_SetLogLevel(root, WLOG_INFO);
+        WLog_SetLogAppenderType(root, WLOG_APPENDER_CALLBACK);
+        wLogAppender* app = WLog_GetLogAppender(root);
+        if (app) {
+            static wLogCallbacks cbs{};
+            cbs.message = cb_wlog_message;
+            WLog_ConfigureAppender(app, "callbacks", &cbs);
+        }
+    }
+}
+
 } // namespace
 
-RdpClient::RdpClient() = default;
+RdpClient::RdpClient() {
+    input_event_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+}
 
 RdpClient::~RdpClient() {
     stop();
+    if (input_event_) {
+        CloseHandle(input_event_);
+        input_event_ = nullptr;
+    }
 }
 
 #ifdef __OHOS__
@@ -282,6 +341,9 @@ void RdpClient::set_native_window(OHNativeWindow* window) {
     window_ = window;
     configured_w_ = 0;
     configured_h_ = 0;
+    cached_src_w_ = 0;
+    cached_dst_w_ = 0;
+    cached_x_map_.clear();
 }
 #endif
 
@@ -289,6 +351,10 @@ void RdpClient::set_state(const std::string& st, const std::string& err) {
     std::lock_guard<std::mutex> lk(state_mu_);
     state_ = st;
     if (!err.empty()) last_error_ = err;
+}
+
+void RdpClient::clear_sensitive() {
+    secure_zero_str(cfg_.password);
 }
 
 RdpSessionStats RdpClient::stats() const {
@@ -300,7 +366,21 @@ RdpSessionStats RdpClient::stats() const {
     std::lock_guard<std::mutex> lk(state_mu_);
     st.state = state_;
     st.last_error = last_error_;
+    st.cert_fingerprint = cert_fingerprint_;
     return st;
+}
+
+bool RdpClient::on_verify_certificate(const char* fingerprint) {
+    std::string fp = fingerprint ? std::string(fingerprint) : "";
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (!fp.empty()) cert_fingerprint_ = fp;
+    }
+    if (!cfg_.expected_fingerprint.empty() && !fp.empty() && cfg_.expected_fingerprint != fp) {
+        set_state("CertMismatch", "Windows RDP 证书指纹已变更，可能存在安全风险（可在编辑主机中重置指纹）");
+        return false;
+    }
+    return true;
 }
 
 bool RdpClient::start(const RdpConnectConfig& cfg) {
@@ -317,9 +397,15 @@ bool RdpClient::start(const RdpConnectConfig& cfg) {
     last_buttons_ = 0;
 
     {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        input_queue_.clear();
+        if (input_event_) ResetEvent(input_event_);
+    }
+    {
         std::lock_guard<std::mutex> lk(state_mu_);
         state_ = "Connecting RDP";
         last_error_.clear();
+        cert_fingerprint_.clear();
     }
 
     stop_req_.store(false);
@@ -331,6 +417,7 @@ bool RdpClient::start(const RdpConnectConfig& cfg) {
 
 void RdpClient::stop() {
     stop_req_.store(true);
+    if (input_event_) SetEvent(input_event_);
     {
         std::lock_guard<std::mutex> lk(inst_mu_);
         if (instance_) {
@@ -340,8 +427,14 @@ void RdpClient::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
+    {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        input_queue_.clear();
+        if (input_event_) ResetEvent(input_event_);
+    }
     connected_.store(false);
     running_.store(false);
+    clear_sensitive();
 }
 
 void RdpClient::on_desktop_resize(uint32_t w, uint32_t h) {
@@ -400,10 +493,14 @@ void RdpClient::on_end_paint(const uint8_t* rgba, uint32_t w, uint32_t h, uint32
                         copy_bytes);
         }
     } else if (dst_w > 0 && dst_h > 0) {
-        // Fast integer nearest-neighbor scale to fill the entire NativeWindow buffer (no black corner)
-        std::vector<uint32_t> x_map(dst_w);
-        for (uint32_t x = 0; x < dst_w; ++x) {
-            x_map[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * w) / dst_w);
+        // Reuse cached X scale table to avoid per-frame heap allocations
+        if (cached_src_w_ != w || cached_dst_w_ != dst_w) {
+            cached_x_map_.resize(dst_w);
+            for (uint32_t x = 0; x < dst_w; ++x) {
+                cached_x_map_[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * w) / dst_w);
+            }
+            cached_src_w_ = w;
+            cached_dst_w_ = dst_w;
         }
         uint32_t max_dst_px = std::min<uint32_t>(dst_w, dst_stride / 4u);
         for (uint32_t y = 0; y < dst_h; ++y) {
@@ -411,7 +508,7 @@ void RdpClient::on_end_paint(const uint8_t* rgba, uint32_t w, uint32_t h, uint32
             const auto* src_row = reinterpret_cast<const uint32_t*>(rgba + static_cast<size_t>(sy) * stride);
             auto* dst_row = reinterpret_cast<uint32_t*>(dst + static_cast<size_t>(y) * dst_stride);
             for (uint32_t x = 0; x < max_dst_px; ++x) {
-                dst_row[x] = src_row[x_map[x]];
+                dst_row[x] = src_row[cached_x_map_[x]];
             }
         }
     }
@@ -427,45 +524,146 @@ void RdpClient::on_end_paint(const uint8_t* rgba, uint32_t w, uint32_t h, uint32
 #endif
 }
 
-std::mutex g_wlog_mu;
-std::string g_last_wlog_err;
-
-BOOL cb_wlog_message(const wLogMessage* msg) {
-    if (!msg || !msg->TextString) return TRUE;
-#ifdef __OHOS__
-    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MacShareRDP",
-                 "[WLog %u] %{public}s", msg->Level, msg->TextString);
-#endif
-    if (msg->Level >= WLOG_ERROR) {
-        std::lock_guard<std::mutex> lk(g_wlog_mu);
-        g_last_wlog_err = msg->TextString;
+void RdpClient::enqueue_input(RdpInputOp&& op) {
+    if (!connected_.load()) return;
+    {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        // Coalesce consecutive hover-only pointer moves
+        if (op.kind == RdpInputOp::Kind::kPointer && op.buttons == 0 &&
+            !input_queue_.empty() &&
+            input_queue_.back().kind == RdpInputOp::Kind::kPointer &&
+            input_queue_.back().buttons == 0) {
+            input_queue_.back() = std::move(op);
+        } else {
+            if (input_queue_.size() > 512) input_queue_.pop_front();
+            input_queue_.push_back(std::move(op));
+        }
     }
-    return TRUE;
+    if (input_event_) SetEvent(input_event_);
 }
 
-void init_freerdp_logging_and_ssl(int& def_ok, int& leg_ok) {
-#ifdef __OHOS__
-    // Redirect HOME / XDG_CONFIG_HOME to writable HarmonyOS app sandbox cache dir
-    // so FreeRDP's certificate store can initialize cleanly.
-    ::setenv("HOME", "/data/storage/el2/base/cache", 1);
-    ::setenv("XDG_CONFIG_HOME", "/data/storage/el2/base/cache", 1);
-#endif
-    OSSL_PROVIDER_add_builtin(nullptr, "legacy", ossl_legacy_provider_init);
-    OSSL_PROVIDER* def_p = OSSL_PROVIDER_load(nullptr, "default");
-    OSSL_PROVIDER* leg_p = OSSL_PROVIDER_load(nullptr, "legacy");
-    def_ok = def_p ? 1 : 0;
-    leg_ok = leg_p ? 1 : 0;
-    winpr_InitializeSSL(WINPR_SSL_INIT_DEFAULT);
+void RdpClient::apply_key_event_on_worker(rdp_freerdp* inst, uint32_t keysym, bool down) {
+    if (!inst || !inst->input) return;
+    RdpScancode sc = keysym_to_rdp_scancode(keysym);
+    if (sc.code != 0) {
+        UINT16 flags = (down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE) | (sc.extended ? KBD_FLAGS_EXTENDED : 0);
+        freerdp_input_send_keyboard_event(inst->input, flags, sc.code);
+    } else if (keysym >= 0x20 && keysym <= 0xFFFF) {
+        UINT16 flags = down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE;
+        freerdp_input_send_unicode_keyboard_event(inst->input, flags, static_cast<UINT16>(keysym));
+    }
+}
 
-    wLog* root = WLog_GetRoot();
-    if (root) {
-        WLog_SetLogLevel(root, WLOG_INFO);
-        WLog_SetLogAppenderType(root, WLOG_APPENDER_CALLBACK);
-        wLogAppender* app = WLog_GetLogAppender(root);
-        if (app) {
-            static wLogCallbacks cbs{};
-            cbs.message = cb_wlog_message;
-            WLog_ConfigureAppender(app, "callbacks", &cbs);
+void RdpClient::drain_inputs_on_worker(rdp_freerdp* inst) {
+    std::deque<RdpInputOp> batch;
+    {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        batch.swap(input_queue_);
+        if (input_event_) ResetEvent(input_event_);
+    }
+    if (!inst || !inst->input) return;
+
+    const uint32_t cur_w = std::max<uint32_t>(1, width_.load() - 1);
+    const uint32_t cur_h = std::max<uint32_t>(1, height_.load() - 1);
+
+    for (const auto& op : batch) {
+        if (stop_req_.load()) break;
+        switch (op.kind) {
+            case RdpInputOp::Kind::kPointer: {
+                uint16_t x = static_cast<uint16_t>(std::lround(std::clamp(op.nx, 0.0f, 1.0f) * cur_w));
+                uint16_t y = static_cast<uint16_t>(std::lround(std::clamp(op.ny, 0.0f, 1.0f) * cur_h));
+                uint8_t prev = last_buttons_;
+                last_buttons_ = op.buttons;
+                if (prev == op.buttons) {
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_MOVE, x, y);
+                } else {
+                    if ((op.buttons & 1) != (prev & 1)) {
+                        UINT16 flags = PTR_FLAGS_BUTTON1 | ((op.buttons & 1) ? PTR_FLAGS_DOWN : 0);
+                        freerdp_input_send_mouse_event(inst->input, flags, x, y);
+                    }
+                    if ((op.buttons & 4) != (prev & 4)) {
+                        UINT16 flags = PTR_FLAGS_BUTTON2 | ((op.buttons & 4) ? PTR_FLAGS_DOWN : 0);
+                        freerdp_input_send_mouse_event(inst->input, flags, x, y);
+                    }
+                }
+                break;
+            }
+            case RdpInputOp::Kind::kScroll: {
+                uint16_t x = static_cast<uint16_t>(std::lround(std::clamp(op.nx, 0.0f, 1.0f) * cur_w));
+                uint16_t y = static_cast<uint16_t>(std::lround(std::clamp(op.ny, 0.0f, 1.0f) * cur_h));
+                if (op.dy != 0) {
+                    int units = std::clamp(std::abs(op.dy) * 30, 30, 255);
+                    UINT16 flags = PTR_FLAGS_WHEEL | (op.dy < 0 ? PTR_FLAGS_WHEEL_NEGATIVE : 0) |
+                                   static_cast<UINT16>(units & WheelRotationMask);
+                    freerdp_input_send_mouse_event(inst->input, flags, x, y);
+                }
+                if (op.dx != 0) {
+                    int units = std::clamp(std::abs(op.dx) * 30, 30, 255);
+                    UINT16 flags = PTR_FLAGS_HWHEEL | (op.dx < 0 ? PTR_FLAGS_WHEEL_NEGATIVE : 0) |
+                                   static_cast<UINT16>(units & WheelRotationMask);
+                    freerdp_input_send_mouse_event(inst->input, flags, x, y);
+                }
+                break;
+            }
+            case RdpInputOp::Kind::kClick: {
+                uint16_t x = static_cast<uint16_t>(std::lround(std::clamp(op.nx, 0.0f, 1.0f) * cur_w));
+                uint16_t y = static_cast<uint16_t>(std::lround(std::clamp(op.ny, 0.0f, 1.0f) * cur_h));
+                if (op.button == 2) {
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON2 | PTR_FLAGS_DOWN, x, y);
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON2, x, y);
+                } else if (op.button == 3) {
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON1 | PTR_FLAGS_DOWN, x, y);
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON1, x, y);
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON1 | PTR_FLAGS_DOWN, x, y);
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON1, x, y);
+                } else {
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON1 | PTR_FLAGS_DOWN, x, y);
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON1, x, y);
+                }
+                break;
+            }
+            case RdpInputOp::Kind::kKey: {
+                apply_key_event_on_worker(inst, op.keysym, op.down);
+                break;
+            }
+            case RdpInputOp::Kind::kKeyTap: {
+                // Map Mac Cmd (bit0) -> Ctrl on Windows so Cmd+C/V/A/Z work naturally
+                if (op.mod_mask & 1) apply_key_event_on_worker(inst, 0xFFE3, true);
+                if (op.mod_mask & 2) apply_key_event_on_worker(inst, 0xFFE9, true);
+                if (op.mod_mask & 4) apply_key_event_on_worker(inst, 0xFFE3, true);
+                if (op.mod_mask & 8) apply_key_event_on_worker(inst, 0xFFE1, true);
+                apply_key_event_on_worker(inst, op.keysym, true);
+                apply_key_event_on_worker(inst, op.keysym, false);
+                if (op.mod_mask & 8) apply_key_event_on_worker(inst, 0xFFE1, false);
+                if (op.mod_mask & 4) apply_key_event_on_worker(inst, 0xFFE3, false);
+                if (op.mod_mask & 2) apply_key_event_on_worker(inst, 0xFFE9, false);
+                if (op.mod_mask & 1) apply_key_event_on_worker(inst, 0xFFE3, false);
+                break;
+            }
+            case RdpInputOp::Kind::kText: {
+                auto u16 = utf8_to_utf16(op.text);
+                for (uint16_t ch : u16) {
+                    if (ch == '\n' || ch == '\r') {
+                        freerdp_input_send_keyboard_event(inst->input, KBD_FLAGS_DOWN, 0x1C);
+                        freerdp_input_send_keyboard_event(inst->input, KBD_FLAGS_RELEASE, 0x1C);
+                    } else {
+                        freerdp_input_send_unicode_keyboard_event(inst->input, KBD_FLAGS_DOWN, ch);
+                        freerdp_input_send_unicode_keyboard_event(inst->input, KBD_FLAGS_RELEASE, ch);
+                    }
+                }
+                break;
+            }
+            case RdpInputOp::Kind::kRefresh: {
+                if (inst->update && inst->update->RefreshRect) {
+                    RECTANGLE_16 rect{};
+                    rect.left = 0;
+                    rect.top = 0;
+                    rect.right = static_cast<UINT16>(width_.load());
+                    rect.bottom = static_cast<UINT16>(height_.load());
+                    inst->update->RefreshRect(inst->context, 1, &rect);
+                }
+                break;
+            }
         }
     }
 }
@@ -476,10 +674,6 @@ void RdpClient::worker_loop() {
     static int s_leg_ok = 0;
     std::call_once(ossl_once, []() {
         init_freerdp_logging_and_ssl(s_def_ok, s_leg_ok);
-#ifdef __OHOS__
-        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MacShareRDP",
-                     "OpenSSL providers loaded: default=%d legacy=%d", s_def_ok, s_leg_ok);
-#endif
     });
 
     {
@@ -487,7 +681,7 @@ void RdpClient::worker_loop() {
         g_last_wlog_err.clear();
     }
 
-    auto configure_instance = [&](freerdp* inst, bool allow_nla) {
+    auto configure_instance = [&](freerdp* inst) {
         rdpSettings* s = inst->settings;
         s->ServerHostname = _strdup(cfg_.host.c_str());
         s->ServerPort = static_cast<UINT32>(cfg_.port);
@@ -499,6 +693,7 @@ void RdpClient::worker_loop() {
         if (s->ClientHostname) free(s->ClientHostname);
         s->ClientHostname = _strdup("HarmonyOS");
 #ifdef __OHOS__
+        // Configure writable sandbox paths via FreeRDP settings instead of mutating process HOME
         if (s->HomePath) free(s->HomePath);
         s->HomePath = _strdup("/data/storage/el2/base/cache");
         if (s->ConfigPath) free(s->ConfigPath);
@@ -509,94 +704,104 @@ void RdpClient::worker_loop() {
         s->ColorDepth = 32;
         s->SoftwareGdi = TRUE;
         s->AutoLogonEnabled = TRUE;
-        s->IgnoreCertificate = TRUE;
-        s->AutoAcceptCertificate = TRUE;
-        s->TlsSecLevel = 0;
-        s->NlaSecurity = allow_nla ? TRUE : FALSE;
+        // Enforce TOFU certificate verification in cb_verify_cert_ex (not blind IgnoreCertificate)
+        s->IgnoreCertificate = FALSE;
+        s->AutoAcceptCertificate = FALSE;
+        s->TlsSecLevel = 1;
+        s->NlaSecurity = TRUE;
         s->TlsSecurity = TRUE;
         s->RdpSecurity = TRUE;
         s->NegotiateSecurityLayer = TRUE;
         s->UseRdpSecurityLayer = FALSE;
     };
 
-    auto create_instance = [&]() -> freerdp* {
-        freerdp* inst = freerdp_new();
-        if (!inst) return nullptr;
-        inst->ContextSize = sizeof(MyRdpContext);
-        inst->PreConnect = cb_pre_connect;
-        inst->PostConnect = cb_post_connect;
-        inst->PostDisconnect = cb_post_disconnect;
-        inst->Authenticate = cb_authenticate;
-        inst->VerifyCertificateEx = cb_verify_cert_ex;
-        inst->VerifyChangedCertificateEx = cb_verify_changed_cert_ex;
-        if (!freerdp_context_new(inst)) {
-            freerdp_free(inst);
-            return nullptr;
-        }
-        reinterpret_cast<MyRdpContext*>(inst->context)->self = this;
-        return inst;
-    };
-
-    freerdp* inst = create_instance();
+    freerdp* inst = freerdp_new();
     if (!inst) {
         set_state("Error", "初始化 FreeRDP 实例失败");
+        clear_sensitive();
         running_.store(false);
         return;
     }
 
-    configure_instance(inst, true);
+    inst->ContextSize = sizeof(MyRdpContext);
+    inst->PreConnect = cb_pre_connect;
+    inst->PostConnect = cb_post_connect;
+    inst->PostDisconnect = cb_post_disconnect;
+    inst->Authenticate = cb_authenticate;
+    inst->VerifyCertificateEx = cb_verify_cert_ex;
+    inst->VerifyChangedCertificateEx = cb_verify_changed_cert_ex;
+
+    if (!freerdp_context_new(inst)) {
+        freerdp_free(inst);
+        set_state("Error", "初始化 FreeRDP 上下文失败");
+        clear_sensitive();
+        running_.store(false);
+        return;
+    }
+    reinterpret_cast<MyRdpContext*>(inst->context)->self = this;
+    configure_instance(inst);
+
     {
         std::lock_guard<std::mutex> lk(inst_mu_);
         instance_ = inst;
     }
 
-#ifdef __OHOS__
-    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MacShareRDP",
-                 "RDP connecting %{public}s:%d user=%{public}s %ux%u (ssl def=%d leg=%d)",
-                 cfg_.host.c_str(), cfg_.port, cfg_.username.c_str(),
-                 cfg_.width, cfg_.height, s_def_ok, s_leg_ok);
-#endif
-
     BOOL ok = freerdp_connect(inst);
-    UINT32 err = ok ? 0 : freerdp_get_last_error(inst->context);
+    // Clear password from cfg_ and FreeRDP settings right after handshake completes
+    clear_sensitive();
+    if (inst->settings && inst->settings->Password) {
+        size_t plen = std::strlen(inst->settings->Password);
+        volatile char* pp = inst->settings->Password;
+        for (size_t i = 0; i < plen; ++i) pp[i] = 0;
+    }
 
-    if (!ok || !inst) {
-        const char* err_name = inst ? freerdp_get_last_error_name(err) : "";
-        const char* err_str = inst ? freerdp_get_last_error_string(err) : "";
+    if (!ok) {
+        UINT32 err = freerdp_get_last_error(inst->context);
+        const char* err_name = freerdp_get_last_error_name(err);
+        const char* err_str = freerdp_get_last_error_string(err);
         std::string wlog_err;
         {
             std::lock_guard<std::mutex> lk(g_wlog_mu);
             wlog_err = g_last_wlog_err;
         }
-#ifdef __OHOS__
-        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MacShareRDP",
-                     "RDP connect failed: 0x%x (%{public}s) %{public}s | wlog=%{public}s",
-                     err, err_name ? err_name : "", err_str ? err_str : "", wlog_err.c_str());
-#endif
-        std::string msg = "RDP 连接失败";
-        if (err == FREERDP_ERROR_AUTHENTICATION_FAILED) {
-            msg = "Windows 用户名或密码错误 (NLA)";
-            set_state("AuthFailed", msg);
-        } else if (!wlog_err.empty()) {
-            msg = "RDP: " + wlog_err;
-            set_state("Error", msg);
-        } else if (err_str && err_str[0]) {
-            msg = std::string("RDP: ") + err_str;
-            set_state("Error", msg);
-        } else {
-            set_state("Error", msg);
+        std::string cur_state;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            cur_state = state_;
+        }
+        if (cur_state != "CertMismatch") {
+            std::string msg = "RDP 连接失败";
+            if (err == FREERDP_ERROR_AUTHENTICATION_FAILED) {
+                msg = "Windows 用户名或密码错误 (NLA)";
+                set_state("AuthFailed", msg);
+            } else if (!wlog_err.empty()) {
+                msg = "RDP: " + wlog_err;
+                set_state("Error", msg);
+            } else if (err_str && err_str[0]) {
+                msg = std::string("RDP: ") + err_str;
+                set_state("Error", msg);
+            } else if (err_name && err_name[0]) {
+                msg = std::string("RDP: ") + err_name;
+                set_state("Error", msg);
+            } else {
+                set_state("Error", msg);
+            }
         }
     } else {
         connected_.store(true);
         set_state("Streaming RDP");
-        LOGI("RDP connected %ux%u", width_.load(), height_.load());
 
         HANDLE handles[64];
         while (!stop_req_.load() && !freerdp_shall_disconnect(inst)) {
-            DWORD n = freerdp_get_event_handles(inst->context, handles, 64);
+            drain_inputs_on_worker(inst);
+            DWORD n = freerdp_get_event_handles(inst->context, handles, 63);
             if (n == 0) break;
+            if (input_event_) {
+                handles[n++] = input_event_;
+            }
             DWORD status = WaitForMultipleObjects(n, handles, FALSE, 100);
             if (status == WAIT_FAILED) break;
+            drain_inputs_on_worker(inst);
             if (!freerdp_check_event_handles(inst->context)) {
                 break;
             }
@@ -609,10 +814,8 @@ void RdpClient::worker_loop() {
         instance_ = nullptr;
     }
 
-    if (inst) {
-        freerdp_context_free(inst);
-        freerdp_free(inst);
-    }
+    freerdp_context_free(inst);
+    freerdp_free(inst);
 
     connected_.store(false);
     running_.store(false);
@@ -625,135 +828,61 @@ void RdpClient::worker_loop() {
 }
 
 void RdpClient::send_pointer_normalized(float nx, float ny, uint8_t buttons) {
-    if (!connected_.load()) return;
-    std::lock_guard<std::mutex> lk(inst_mu_);
-    if (!instance_ || !instance_->input) return;
-
-    uint16_t x = static_cast<uint16_t>(std::lround(std::clamp(nx, 0.0f, 1.0f) * std::max<uint32_t>(1, width_.load() - 1)));
-    uint16_t y = static_cast<uint16_t>(std::lround(std::clamp(ny, 0.0f, 1.0f) * std::max<uint32_t>(1, height_.load() - 1)));
-
-    uint8_t prev = last_buttons_;
-    last_buttons_ = buttons;
-
-    if (prev == buttons) {
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_MOVE, x, y);
-        return;
-    }
-    // Left button change
-    if ((buttons & 1) != (prev & 1)) {
-        UINT16 flags = PTR_FLAGS_BUTTON1 | ((buttons & 1) ? PTR_FLAGS_DOWN : 0);
-        freerdp_input_send_mouse_event(instance_->input, flags, x, y);
-    }
-    // Right button change
-    if ((buttons & 4) != (prev & 4)) {
-        UINT16 flags = PTR_FLAGS_BUTTON2 | ((buttons & 4) ? PTR_FLAGS_DOWN : 0);
-        freerdp_input_send_mouse_event(instance_->input, flags, x, y);
-    }
+    RdpInputOp op;
+    op.kind = RdpInputOp::Kind::kPointer;
+    op.nx = nx;
+    op.ny = ny;
+    op.buttons = buttons;
+    enqueue_input(std::move(op));
 }
 
 void RdpClient::send_scroll_normalized(float nx, float ny, int dx, int dy) {
-    if (!connected_.load()) return;
-    std::lock_guard<std::mutex> lk(inst_mu_);
-    if (!instance_ || !instance_->input) return;
-
-    uint16_t x = static_cast<uint16_t>(std::lround(std::clamp(nx, 0.0f, 1.0f) * std::max<uint32_t>(1, width_.load() - 1)));
-    uint16_t y = static_cast<uint16_t>(std::lround(std::clamp(ny, 0.0f, 1.0f) * std::max<uint32_t>(1, height_.load() - 1)));
-
-    if (dy != 0) {
-        int units = std::clamp(std::abs(dy) * 30, 30, 255);
-        UINT16 flags = PTR_FLAGS_WHEEL | (dy < 0 ? PTR_FLAGS_WHEEL_NEGATIVE : 0) | static_cast<UINT16>(units & WheelRotationMask);
-        freerdp_input_send_mouse_event(instance_->input, flags, x, y);
-    }
-    if (dx != 0) {
-        int units = std::clamp(std::abs(dx) * 30, 30, 255);
-        UINT16 flags = PTR_FLAGS_HWHEEL | (dx < 0 ? PTR_FLAGS_WHEEL_NEGATIVE : 0) | static_cast<UINT16>(units & WheelRotationMask);
-        freerdp_input_send_mouse_event(instance_->input, flags, x, y);
-    }
+    RdpInputOp op;
+    op.kind = RdpInputOp::Kind::kScroll;
+    op.nx = nx;
+    op.ny = ny;
+    op.dx = dx;
+    op.dy = dy;
+    enqueue_input(std::move(op));
 }
 
 void RdpClient::send_click_normalized(float nx, float ny, int button) {
-    if (!connected_.load()) return;
-    std::lock_guard<std::mutex> lk(inst_mu_);
-    if (!instance_ || !instance_->input) return;
-
-    uint16_t x = static_cast<uint16_t>(std::lround(std::clamp(nx, 0.0f, 1.0f) * std::max<uint32_t>(1, width_.load() - 1)));
-    uint16_t y = static_cast<uint16_t>(std::lround(std::clamp(ny, 0.0f, 1.0f) * std::max<uint32_t>(1, height_.load() - 1)));
-
-    if (button == 2) {
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_BUTTON2 | PTR_FLAGS_DOWN, x, y);
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_BUTTON2, x, y);
-    } else if (button == 3) {
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_BUTTON1 | PTR_FLAGS_DOWN, x, y);
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_BUTTON1, x, y);
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_BUTTON1 | PTR_FLAGS_DOWN, x, y);
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_BUTTON1, x, y);
-    } else {
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_BUTTON1 | PTR_FLAGS_DOWN, x, y);
-        freerdp_input_send_mouse_event(instance_->input, PTR_FLAGS_BUTTON1, x, y);
-    }
+    RdpInputOp op;
+    op.kind = RdpInputOp::Kind::kClick;
+    op.nx = nx;
+    op.ny = ny;
+    op.button = button;
+    enqueue_input(std::move(op));
 }
 
 void RdpClient::send_key_event(uint32_t keysym, bool down) {
-    if (!connected_.load()) return;
-    std::lock_guard<std::mutex> lk(inst_mu_);
-    if (!instance_ || !instance_->input) return;
-
-    RdpScancode sc = keysym_to_rdp_scancode(keysym);
-    if (sc.code != 0) {
-        UINT16 flags = (down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE) | (sc.extended ? KBD_FLAGS_EXTENDED : 0);
-        freerdp_input_send_keyboard_event(instance_->input, flags, sc.code);
-    } else if (keysym >= 0x20 && keysym <= 0xFFFF) {
-        UINT16 flags = down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE;
-        freerdp_input_send_unicode_keyboard_event(instance_->input, flags, static_cast<UINT16>(keysym));
-    }
+    RdpInputOp op;
+    op.kind = RdpInputOp::Kind::kKey;
+    op.keysym = keysym;
+    op.down = down;
+    enqueue_input(std::move(op));
 }
 
 void RdpClient::send_key_tap(uint32_t keysym, uint32_t mod_mask) {
-    if (!connected_.load()) return;
-    // Map Mac Cmd (bit0) -> Ctrl on Windows so Cmd+C/V/A/Z work naturally!
-    if (mod_mask & 1) send_key_event(0xFFE3, true);  // Ctrl
-    if (mod_mask & 2) send_key_event(0xFFE9, true);  // Alt
-    if (mod_mask & 4) send_key_event(0xFFE3, true);  // Ctrl
-    if (mod_mask & 8) send_key_event(0xFFE1, true);  // Shift
-
-    send_key_event(keysym, true);
-    send_key_event(keysym, false);
-
-    if (mod_mask & 8) send_key_event(0xFFE1, false);
-    if (mod_mask & 4) send_key_event(0xFFE3, false);
-    if (mod_mask & 2) send_key_event(0xFFE9, false);
-    if (mod_mask & 1) send_key_event(0xFFE3, false);
+    RdpInputOp op;
+    op.kind = RdpInputOp::Kind::kKeyTap;
+    op.keysym = keysym;
+    op.mod_mask = mod_mask;
+    enqueue_input(std::move(op));
 }
 
 void RdpClient::send_text_utf8(const std::string& text) {
-    if (!connected_.load() || text.empty()) return;
-    std::lock_guard<std::mutex> lk(inst_mu_);
-    if (!instance_ || !instance_->input) return;
-
-    auto u16 = utf8_to_utf16(text);
-    for (uint16_t ch : u16) {
-        if (ch == '\n' || ch == '\r') {
-            freerdp_input_send_keyboard_event(instance_->input, KBD_FLAGS_DOWN, 0x1C);
-            freerdp_input_send_keyboard_event(instance_->input, KBD_FLAGS_RELEASE, 0x1C);
-        } else {
-            freerdp_input_send_unicode_keyboard_event(instance_->input, KBD_FLAGS_DOWN, ch);
-            freerdp_input_send_unicode_keyboard_event(instance_->input, KBD_FLAGS_RELEASE, ch);
-        }
-    }
+    if (text.empty()) return;
+    RdpInputOp op;
+    op.kind = RdpInputOp::Kind::kText;
+    op.text = text;
+    enqueue_input(std::move(op));
 }
 
 void RdpClient::request_refresh() {
-    if (!connected_.load()) return;
-    std::lock_guard<std::mutex> lk(inst_mu_);
-    if (!instance_ || !instance_->update) return;
-    RECTANGLE_16 rect{};
-    rect.left = 0;
-    rect.top = 0;
-    rect.right = static_cast<UINT16>(width_.load());
-    rect.bottom = static_cast<UINT16>(height_.load());
-    if (instance_->update->RefreshRect) {
-        instance_->update->RefreshRect(instance_->context, 1, &rect);
-    }
+    RdpInputOp op;
+    op.kind = RdpInputOp::Kind::kRefresh;
+    enqueue_input(std::move(op));
 }
 
 } // namespace macshare

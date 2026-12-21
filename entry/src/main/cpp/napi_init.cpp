@@ -59,8 +59,8 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
 }
 
 napi_value NapiConnectRdp(napi_env env, napi_callback_info info) {
-    size_t argc = 7;
-    napi_value args[7]{};
+    size_t argc = 8;
+    napi_value args[8]{};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     macshare::RdpConnectConfig cfg;
@@ -82,6 +82,9 @@ napi_value NapiConnectRdp(napi_env env, napi_callback_info info) {
         int32_t h = 0;
         napi_get_value_int32(env, args[6], &h);
         cfg.height = h > 0 ? static_cast<uint32_t>(h) : 0;
+    }
+    if (argc >= 8) {
+        cfg.expected_fingerprint = get_utf8(env, args[7]);
     }
 
     bool ok = macshare::AppController::instance().connect_rdp(cfg);
@@ -277,6 +280,7 @@ napi_value NapiGetStats(napi_env env, napi_callback_info /*info*/) {
     set_num("decodedFrames", static_cast<double>(decoded));
     set_num("packetGaps", static_cast<double>(st.packet_gaps));
     set_num("audioPackets", static_cast<double>(st.audio_packets));
+    set_str("certFingerprint", st.cert_fingerprint);
     return obj;
 }
 
@@ -286,11 +290,11 @@ macshare::SshClient& ssh_singleton() {
 }
 
 napi_value NapiSshConnect(napi_env env, napi_callback_info info) {
-    size_t argc = 6;
-    napi_value args[6]{};
+    size_t argc = 7;
+    napi_value args[7]{};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
-    std::string host, user, pass;
+    std::string host, user, pass, expected_fp;
     int32_t port = 22;
     int32_t cols = 80;
     int32_t rows = 24;
@@ -300,8 +304,9 @@ napi_value NapiSshConnect(napi_env env, napi_callback_info info) {
     if (argc >= 4) pass = get_utf8(env, args[3]);
     if (argc >= 5) napi_get_value_int32(env, args[4], &cols);
     if (argc >= 6) napi_get_value_int32(env, args[5], &rows);
+    if (argc >= 7) expected_fp = get_utf8(env, args[6]);
 
-    bool ok = ssh_singleton().start(host, port, user, pass, cols, rows);
+    bool ok = ssh_singleton().start(host, port, user, pass, cols, rows, expected_fp);
     napi_value ret;
     napi_get_boolean(env, ok, &ret);
     return ret;
@@ -355,15 +360,17 @@ napi_value NapiSshGetStatus(napi_env env, napi_callback_info /*info*/) {
     napi_value obj;
     napi_create_object(env, &obj);
 
-    napi_value nv_run, nv_conn, nv_state, nv_err;
+    napi_value nv_run, nv_conn, nv_state, nv_err, nv_fp;
     napi_get_boolean(env, st.running, &nv_run);
     napi_get_boolean(env, st.connected, &nv_conn);
     napi_create_string_utf8(env, st.state.c_str(), st.state.size(), &nv_state);
     napi_create_string_utf8(env, st.last_error.c_str(), st.last_error.size(), &nv_err);
+    napi_create_string_utf8(env, st.host_fingerprint.c_str(), st.host_fingerprint.size(), &nv_fp);
     napi_set_named_property(env, obj, "running", nv_run);
     napi_set_named_property(env, obj, "connected", nv_conn);
     napi_set_named_property(env, obj, "state", nv_state);
     napi_set_named_property(env, obj, "lastError", nv_err);
+    napi_set_named_property(env, obj, "hostFingerprint", nv_fp);
     return obj;
 }
 
