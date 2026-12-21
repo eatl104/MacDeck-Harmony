@@ -274,6 +274,7 @@ struct Index {
   @State macFsBusy: boolean = false;
   @State macFsError: string = '';
   @State pendingInboxItems: MacInboxItem[] = [];
+  @State rdpInboxItems: SftpEntry[] = [];
   @State inboxDownloadingId: string = '';
   @State inboxBatchLabel: string = '';
   @State inboxDlReceived: number = 0;
@@ -927,6 +928,7 @@ struct Index {
       this.panY = 0;
       this.statsText = `正在连接 RDP ${item.host}:${item.port}...`;
       this.startPolling();
+      this.startInboxPolling();
     } else {
       this.showToast('启动 Windows RDP 连接失败');
     }
@@ -2139,7 +2141,7 @@ struct Index {
       const names: Array<string> = fileIo.listFileSync(dir);
       for (let i = 0; i < names.length; i++) {
         const name = names[i];
-        if (!name || name === '.' || name === '..') continue;
+        if (!name || name === '.' || name === '..' || name === '_win_inbox') continue;
         try {
           const st = fileIo.statSync(`${dir}/${name}`);
           out.push({
@@ -2251,7 +2253,12 @@ struct Index {
   private startInboxPolling(): void {
     this.stopInboxPolling();
     this.inboxPollTimer = setInterval(() => {
-      if (!this.connected || this.activeSessionKind !== 'mac' || !this.host.trim()) return;
+      if (!this.connected) return;
+      if (this.activeSessionKind === 'rdp') {
+        this.pollRdpWinInbox();
+        return;
+      }
+      if (this.activeSessionKind !== 'mac' || !this.host.trim()) return;
       const tok = SecureVault.loadPassword(this.host.trim(), '__macfs_token__');
       if (!tok) return;
       MacFileClient.pollInbox(this.host.trim(), tok).then((items: MacInboxItem[]) => {
@@ -2260,7 +2267,94 @@ struct Index {
           this.pendingInboxItems = items;
         }
       });
-    }, 3000);
+    }, 2500);
+  }
+
+  private pollRdpWinInbox(): void {
+    const inboxDir = `${this.getRdpShareDir()}/_win_inbox`;
+    const found: SftpEntry[] = [];
+    try {
+      if (!fileIo.accessSync(inboxDir)) {
+        if (this.rdpInboxItems.length > 0) this.rdpInboxItems = [];
+        return;
+      }
+      const names: Array<string> = fileIo.listFileSync(inboxDir);
+      for (let i = 0; i < names.length; i++) {
+        const n = names[i];
+        if (!n || n === '.' || n === '..' || n.endsWith('.part')) continue;
+        try {
+          const st = fileIo.statSync(`${inboxDir}/${n}`);
+          if (!st.isDirectory()) {
+            found.push({ name: n, isDir: false, size: st.size, mtime: st.mtime });
+          }
+        } catch (_e) {}
+      }
+    } catch (_e) {
+      return;
+    }
+    found.sort((a: SftpEntry, b: SftpEntry) => a.mtime - b.mtime);
+    if (found.length !== this.rdpInboxItems.length ||
+        (found.length > 0 && this.rdpInboxItems.length > 0 && found[0].name !== this.rdpInboxItems[0].name)) {
+      this.rdpInboxItems = found;
+    }
+  }
+
+  private totalRdpInboxBytes(): number {
+    let sum = 0;
+    for (let i = 0; i < this.rdpInboxItems.length; i++) sum += this.rdpInboxItems[i].size;
+    return sum;
+  }
+
+  private async saveRdpInboxItems(all: boolean): Promise<void> {
+    if (this.rdpInboxItems.length === 0) return;
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    const batch = all ? this.rdpInboxItems.slice() : [this.rdpInboxItems[0]];
+    const names: string[] = [];
+    for (let i = 0; i < batch.length; i++) names.push(batch[i].name);
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = names;
+      const uris: Array<string> = await docPicker.save(saveOpts);
+      if (!uris || uris.length === 0) return;
+      const inboxDir = `${this.getRdpShareDir()}/_win_inbox`;
+      const count = Math.min(batch.length, uris.length);
+      let okCount = 0;
+      const buf = new ArrayBuffer(65536);
+      for (let i = 0; i < count; i++) {
+        const entry = batch[i];
+        const srcPath = `${inboxDir}/${entry.name}`;
+        try {
+          const src = fileIo.openSync(srcPath, fileIo.OpenMode.READ_ONLY);
+          const dst = fileIo.openSync(uris[i], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+          let off = 0;
+          while (true) {
+            const n = fileIo.readSync(src.fd, buf, { offset: off });
+            if (n <= 0) break;
+            fileIo.writeSync(dst.fd, buf, { length: n });
+            off += n;
+          }
+          fileIo.closeSync(src);
+          fileIo.closeSync(dst);
+          try { fileIo.unlinkSync(srcPath); } catch (_e2) {}
+          okCount++;
+        } catch (_e) {}
+      }
+      this.pollRdpWinInbox();
+      this.showToast(count > 1 ? `已批量保存 ${okCount}/${count} 个 Windows 文件` : `已保存到手机: ${batch[0].name}`);
+    } catch (_e) {
+      this.showToast('保存取消或失败');
+    }
+  }
+
+  private dismissRdpInboxItems(all: boolean): void {
+    const inboxDir = `${this.getRdpShareDir()}/_win_inbox`;
+    const batch = all ? this.rdpInboxItems.slice() : (this.rdpInboxItems.length > 0 ? [this.rdpInboxItems[0]] : []);
+    for (let i = 0; i < batch.length; i++) {
+      try { fileIo.unlinkSync(`${inboxDir}/${batch[i].name}`); } catch (_e) {}
+    }
+    this.pollRdpWinInbox();
   }
 
   private async saveInboxItem(item: MacInboxItem): Promise<void> {
@@ -3007,6 +3101,7 @@ struct Index {
     this.stopPolling();
     this.stopInboxPolling();
     this.pendingInboxItems = [];
+    this.rdpInboxItems = [];
     this.releaseAllStickyMods();
     macshare.disconnect();
     this.connected = false;
@@ -6803,6 +6898,61 @@ struct Index {
         .borderRadius(16)
         .backgroundColor('#E8111827')
         .border({ width: 0.8, color: '#4460A5FA' })
+        .shadow({ radius: 16, color: '#66000000', offsetX: 0, offsetY: 4 })
+        .position({ x: '4%', y: 52 })
+        .onTouch((e: TouchEvent) => { e.stopPropagation(); })
+      }
+
+      // Windows 右键插件一键推送到手机：实时浮窗接收条（支持单文件与多文件批量保存）
+      if (this.connected && !this.sshActive && this.activeSessionKind === 'rdp' && this.rdpInboxItems.length > 0) {
+        Row({ space: 6 }) {
+          Column({ space: 2 }) {
+            Text(this.rdpInboxItems.length > 1
+              ? `Windows 发来 ${this.rdpInboxItems.length} 个文件 · 共 ${this.formatBytes(this.totalRdpInboxBytes())}`
+              : 'Windows 发来文件')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#6EE7B7')
+            Text(this.rdpInboxItems.length > 1
+              ? `${this.rdpInboxItems[0].name} 等 ${this.rdpInboxItems.length} 项`
+              : `${this.rdpInboxItems[0].name} · ${this.formatBytes(this.rdpInboxItems[0].size)}`)
+              .fontSize(12)
+              .fontColor('#FFFFFF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          if (this.rdpInboxItems.length > 1) {
+            Button(`全存(${this.rdpInboxItems.length})`)
+              .fontSize(11).height(30).padding({ left: 10, right: 10 }).borderRadius(15)
+              .backgroundColor('#10B981').fontColor('#FFFFFF')
+              .onClick(() => { this.saveRdpInboxItems(true); })
+
+            Button('全忽略')
+              .fontSize(11).height(30).padding({ left: 8, right: 8 }).borderRadius(15)
+              .backgroundColor('#374151').fontColor('#E5E7EB')
+              .onClick(() => this.dismissRdpInboxItems(true))
+          } else {
+            Button('保存')
+              .fontSize(12).height(30).padding({ left: 12, right: 12 }).borderRadius(15)
+              .backgroundColor('#10B981').fontColor('#FFFFFF')
+              .onClick(() => { this.saveRdpInboxItems(false); })
+
+            Stack() {
+              SymbolGlyph($r('sys.symbol.xmark')).fontSize(13).fontColor(['#9CA3AF'])
+            }
+            .width(28).height(28).borderRadius(14).backgroundColor('#1FFFFFFF')
+            .onClick(() => this.dismissRdpInboxItems(false))
+          }
+        }
+        .width('92%')
+        .constraintSize({ maxWidth: 440 })
+        .padding({ left: 14, right: 10, top: 8, bottom: 8 })
+        .borderRadius(16)
+        .backgroundColor('#E8111827')
+        .border({ width: 0.8, color: '#4410B981' })
         .shadow({ radius: 16, color: '#66000000', offsetX: 0, offsetY: 4 })
         .position({ x: '4%', y: 52 })
         .onTouch((e: TouchEvent) => { e.stopPropagation(); })
