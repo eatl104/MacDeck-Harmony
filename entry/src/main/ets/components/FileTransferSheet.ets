@@ -76,7 +76,7 @@ export struct FileTransferSheet {
         // Header
         Row({ space: 8 }) {
           Column({ space: 2 }) {
-            Text(this.rdpShareMode ? 'Windows 共享盘' : (this.macFsMode ? 'Mac 安全文件传输' : '文件传输 (SFTP)'))
+            Text(this.rdpShareMode ? 'Windows 共享盘' : (this.macFsMode ? '局域网安全文件传输' : '文件传输 (SFTP)'))
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
               .fontColor('#F9FAFB')
@@ -248,49 +248,51 @@ export struct FileTransferSheet {
             .scrollBar(BarState.Auto)
           }
         } else if (this.macFsMode) {
-          // Mac 0x1F clipboard image card
-          Column({ space: 8 }) {
-            Row({ space: 6 }) {
-              Text('Mac 剪贴板传图')
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#93C5FD')
-              Text('免开任何服务 · 走屏幕共享通道')
-                .fontSize(10)
-                .fontColor('#9CA3AF')
+          // Mac 0x1F clipboard image card (only when connected to Mac Screen Sharing)
+          if (this.connected && !this.sshActive && this.activeSessionKind === 'mac') {
+            Column({ space: 8 }) {
+              Row({ space: 6 }) {
+                Text('Mac 剪贴板传图')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#93C5FD')
+                Text('免开任何服务 · 走屏幕共享通道')
+                  .fontSize(10)
+                  .fontColor('#9CA3AF')
+              }
+              .width('100%')
+
+              Row({ space: 8 }) {
+                Button('发图片到 Mac')
+                  .fontSize(12).height(32).borderRadius(16)
+                  .backgroundColor('#2563EB').fontColor('#FFFFFF').layoutWeight(1)
+                  .onClick(() => this.onPickAndSendMacClipImage())
+
+                Button(this.macClipImgSize > 0
+                  ? `存 Mac 图 (${formatBytes(this.macClipImgSize)})`
+                  : '存 Mac 剪贴板图')
+                  .fontSize(12).height(32).borderRadius(16)
+                  .backgroundColor(this.macClipImgSize > 0 ? '#059669' : '#374151')
+                  .fontColor('#FFFFFF').layoutWeight(1)
+                  .onClick(() => this.onSaveMacClipImage())
+              }
+              .width('100%')
             }
             .width('100%')
-
-            Row({ space: 8 }) {
-              Button('发图片到 Mac')
-                .fontSize(12).height(32).borderRadius(16)
-                .backgroundColor('#2563EB').fontColor('#FFFFFF').layoutWeight(1)
-                .onClick(() => this.onPickAndSendMacClipImage())
-
-              Button(this.macClipImgSize > 0
-                ? `存 Mac 图 (${formatBytes(this.macClipImgSize)})`
-                : '存 Mac 剪贴板图')
-                .fontSize(12).height(32).borderRadius(16)
-                .backgroundColor(this.macClipImgSize > 0 ? '#059669' : '#374151')
-                .fontColor('#FFFFFF').layoutWeight(1)
-                .onClick(() => this.onSaveMacClipImage())
-            }
-            .width('100%')
+            .padding(10)
+            .borderRadius(12)
+            .backgroundColor('#1E2563EB')
+            .border({ width: 0.6, color: '#3360A5FA' })
           }
-          .width('100%')
-          .padding(10)
-          .borderRadius(12)
-          .backgroundColor('#1E2563EB')
-          .border({ width: 0.6, color: '#3360A5FA' })
 
           if (!this.macFsOnline) {
             Column({ space: 8 }) {
-              Text('未检测到 Mac 安全文件服务 (HTTPS:15910)')
+              Text('未检测到局域网安全文件服务 (HTTPS:15910)')
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#FCD34D')
                 .width('100%')
-              Text('在 Mac 终端执行一次即可后台自启（免开 SSH）：\npython3 tools/macdeck_fileserver.py --install-launchagent --install-finder-action')
+              Text('Windows：运行 tools\\win_send_to_macdeck\\install_send_to_phone.bat\nMac：运行 python3 tools/macdeck_fileserver.py --install-launchagent')
                 .fontSize(11)
                 .fontColor('#9CA3AF')
                 .width('100%')
@@ -299,10 +301,12 @@ export struct FileTransferSheet {
                   .fontSize(12).height(32).borderRadius(16)
                   .backgroundColor('#2563EB').fontColor('#FFFFFF').layoutWeight(1)
                   .onClick(() => this.onRedetectMacFs())
-                Button('改用 SFTP')
-                  .fontSize(12).height(32).borderRadius(16)
-                  .backgroundColor('#374151').fontColor('#E5E7EB').layoutWeight(1)
-                  .onClick(() => this.onOpenMacSftpFallback())
+                if (this.connected) {
+                  Button('改用 SFTP')
+                    .fontSize(12).height(32).borderRadius(16)
+                    .backgroundColor('#374151').fontColor('#E5E7EB').layoutWeight(1)
+                    .onClick(() => this.onOpenMacSftpFallback())
+                }
               }
               .width('100%')
             }
@@ -312,7 +316,7 @@ export struct FileTransferSheet {
             .backgroundColor('#18FFFFFF')
           } else if (this.macFsNeedToken) {
             Column({ space: 8 }) {
-              Text('首次配对：请输入 Mac 端生成的访问口令 (Token)')
+              Text('首次配对：请输入电脑端生成的访问口令 (Token)')
                 .fontSize(12)
                 .fontColor('#E5E7EB')
                 .width('100%')

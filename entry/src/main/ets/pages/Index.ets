@@ -101,6 +101,8 @@ struct Index {
   @State rdpShareEntries: SftpEntry[] = [];
   @State rdpShareMode: boolean = false;
   @State macFsMode: boolean = false;
+  @State macFsTargetHost: string = '';
+  @State inboxSourceLabel: string = 'Mac';
   @State macFsOnline: boolean = false;
   @State macFsToken: string = '';
   @State macFsNeedToken: boolean = false;
@@ -251,6 +253,7 @@ struct Index {
     this.loadPreferences();
     this.registerImeHeightListener();
     this.processPendingIncomingShares();
+    this.startInboxPolling();
   }
 
   onPageShow(): void {
@@ -2089,23 +2092,69 @@ struct Index {
     }
   }
 
+  private getActiveFsHost(): string {
+    return (this.macFsTargetHost || this.host).trim();
+  }
+
+  private pollHttpsInboxForHost(targetHost: string, label: string): void {
+    const h = targetHost.trim();
+    if (!h) return;
+    const tok = SecureVault.loadPassword(h, '__macfs_token__');
+    if (!tok) return;
+    MacFileClient.pollInbox(h, tok).then((items: MacInboxItem[]) => {
+      if (items.length > 0) {
+        if (this.macFsTargetHost !== h ||
+            items.length !== this.pendingInboxItems.length ||
+            (this.pendingInboxItems.length > 0 && items[0].id !== this.pendingInboxItems[0].id)) {
+          this.macFsTargetHost = h;
+          this.inboxSourceLabel = label;
+          this.pendingInboxItems = items;
+        }
+      } else if (this.macFsTargetHost === h && this.pendingInboxItems.length > 0) {
+        this.pendingInboxItems = [];
+      }
+    });
+  }
+
   private startInboxPolling(): void {
     this.stopInboxPolling();
     this.inboxPollTimer = setInterval(() => {
-      if (!this.connected) return;
-      if (this.activeSessionKind === 'rdp') {
-        this.pollRdpWinInbox();
+      if (!this.pageVisible || this.inboxDownloadingId) return;
+      if (this.connected) {
+        if (this.activeSessionKind === 'rdp') {
+          this.pollRdpWinInbox();
+          if (this.lastRdpProfile && this.rdpInboxItems.length === 0) {
+            this.pollHttpsInboxForHost(this.lastRdpProfile.host, this.lastRdpProfile.alias || 'Windows');
+          }
+          return;
+        }
+        if (this.activeSessionKind === 'mac' && this.host.trim()) {
+          this.pollHttpsInboxForHost(this.host.trim(), 'Mac');
+        }
         return;
       }
-      if (this.activeSessionKind !== 'mac' || !this.host.trim()) return;
-      const tok = SecureVault.loadPassword(this.host.trim(), '__macfs_token__');
-      if (!tok) return;
-      MacFileClient.pollInbox(this.host.trim(), tok).then((items: MacInboxItem[]) => {
-        if (items.length !== this.pendingInboxItems.length ||
-            (items.length > 0 && this.pendingInboxItems.length > 0 && items[0].id !== this.pendingInboxItems[0].id)) {
-          this.pendingInboxItems = items;
+      if (this.sshActive) return;
+
+      // Home screen (no RDP/Mac connected): poll paired Windows & Mac hosts for queued LAN inbox files
+      const seen = new Set<string>();
+      for (let i = 0; i < this.rdpHosts.length; i++) {
+        const rh = this.rdpHosts[i];
+        const ip = rh.host.trim();
+        if (!ip || seen.has(ip)) continue;
+        seen.add(ip);
+        if (SecureVault.loadPassword(ip, '__macfs_token__')) {
+          this.pollHttpsInboxForHost(ip, rh.alias ? rh.alias : 'Windows');
         }
-      });
+      }
+      for (let i = 0; i < this.recentHosts.length; i++) {
+        const mh = this.recentHosts[i];
+        const ip = mh.host.trim();
+        if (!ip || seen.has(ip)) continue;
+        seen.add(ip);
+        if (SecureVault.loadPassword(ip, '__macfs_token__')) {
+          this.pollHttpsInboxForHost(ip, mh.alias ? mh.alias : 'Mac');
+        }
+      }
     }, 2500);
   }
 
@@ -2198,7 +2247,7 @@ struct Index {
 
   private async saveInboxItem(item: MacInboxItem): Promise<void> {
     if (this.inboxDownloadingId) return;
-    const h = this.host.trim();
+    const h = this.getActiveFsHost();
     const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
     if (!h || !tok) return;
     const ctx = this.getAbilityContext();
@@ -2346,7 +2395,7 @@ struct Index {
 
   private async saveAllInboxItems(): Promise<void> {
     if (this.inboxDownloadingId || this.pendingInboxItems.length === 0) return;
-    const h = this.host.trim();
+    const h = this.getActiveFsHost();
     const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
     if (!h || !tok) return;
     const ctx = this.getAbilityContext();
@@ -2404,7 +2453,7 @@ struct Index {
 
   private async dismissAllInboxItems(): Promise<void> {
     if (this.inboxDownloadingId) return;
-    const h = this.host.trim();
+    const h = this.getActiveFsHost();
     const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
     const batch = this.pendingInboxItems.slice();
     this.pendingInboxItems = [];
@@ -2416,7 +2465,7 @@ struct Index {
   }
 
   private async dismissInboxItem(item: MacInboxItem): Promise<void> {
-    const h = this.host.trim();
+    const h = this.getActiveFsHost();
     const tok = SecureVault.loadPassword(h, '__macfs_token__') || this.macFsToken.trim();
     this.pendingInboxItems = this.pendingInboxItems.filter((x: MacInboxItem) => x.id !== item.id);
     if (h && tok) {
@@ -2425,7 +2474,7 @@ struct Index {
   }
 
   private async loadMacFsDir(relPath: string): Promise<void> {
-    const h = this.host.trim();
+    const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim();
     if (!h || !tok) {
       this.macFsNeedToken = true;
@@ -2453,7 +2502,7 @@ struct Index {
 
   private async pickAndUploadMacFs(): Promise<void> {
     if (this.macFsBusy) return;
-    const h = this.host.trim();
+    const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim();
     const ctx = this.getAbilityContext();
     if (!ctx || !h || !tok) return;
@@ -2489,7 +2538,7 @@ struct Index {
 
   private async pickAndDownloadMacFs(entry: SftpEntry): Promise<void> {
     if (this.macFsBusy || entry.isDir) return;
-    const h = this.host.trim();
+    const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim();
     const ctx = this.getAbilityContext();
     if (!ctx || !h || !tok) return;
@@ -2521,7 +2570,7 @@ struct Index {
     if (this.macFsBusy) return;
     const rel = this.macFsPath ? `${this.macFsPath}/${entry.name}` : entry.name;
     this.macFsBusy = true;
-    const res = await MacFileClient.remove(this.host.trim(), this.macFsToken.trim(), rel);
+    const res = await MacFileClient.remove(this.getActiveFsHost(), this.macFsToken.trim(), rel);
     this.macFsBusy = false;
     if (res.ok) {
       await this.loadMacFsDir(this.macFsPath);
@@ -2535,7 +2584,7 @@ struct Index {
     if (!name || this.macFsBusy) return;
     const rel = this.macFsPath ? `${this.macFsPath}/${name}` : name;
     this.macFsBusy = true;
-    const res = await MacFileClient.mkdir(this.host.trim(), this.macFsToken.trim(), rel);
+    const res = await MacFileClient.mkdir(this.getActiveFsHost(), this.macFsToken.trim(), rel);
     this.macFsBusy = false;
     this.newFolderName = '';
     this.showNewFolderInput = false;
@@ -2565,6 +2614,33 @@ struct Index {
     this.startSftpPolling();
   }
 
+  private openLanFileModal(hostIp: string, label: string): void {
+    const h = hostIp.trim();
+    if (!h) return;
+    this.triggerHaptic();
+    this.showSwitcher = false;
+    this.showPanel = false;
+    this.showNewFolderInput = false;
+    this.rdpShareMode = false;
+    this.macFsMode = true;
+    this.macFsTargetHost = h;
+    this.inboxSourceLabel = label;
+    this.sftpHostLabel = `${label} 安全文件服务 (https://${h}:15910)`;
+    this.macFsToken = SecureVault.loadPassword(h, '__macfs_token__');
+    this.macFsError = '';
+    this.macFsPath = '';
+    this.macFsEntries = [];
+    this.macFsOnline = false;
+    this.macFsNeedToken = !this.macFsToken;
+    this.showFileModal = true;
+    MacFileClient.ping(h).then((ok: boolean) => {
+      this.macFsOnline = ok;
+      if (ok && this.macFsToken) {
+        this.loadMacFsDir(this.macFsPath);
+      }
+    });
+  }
+
   private openFileModal(): void {
     this.triggerHaptic();
     this.showSwitcher = false;
@@ -2582,20 +2658,7 @@ struct Index {
     this.rdpShareMode = false;
 
     if (!this.sshActive && this.activeSessionKind === 'mac' && this.connected) {
-      this.macFsMode = true;
-      const h = this.host.trim();
-      this.sftpHostLabel = `Mac 安全文件服务 (https://${h}:15910)`;
-      this.macFsToken = SecureVault.loadPassword(h, '__macfs_token__');
-      this.macFsError = '';
-      this.macFsOnline = false;
-      this.macFsNeedToken = !this.macFsToken;
-      this.showFileModal = true;
-      MacFileClient.ping(h).then((ok: boolean) => {
-        this.macFsOnline = ok;
-        if (ok && this.macFsToken) {
-          this.loadMacFsDir(this.macFsPath);
-        }
-      });
+      this.openLanFileModal(this.host.trim(), 'Mac');
       return;
     }
     this.macFsMode = false;
@@ -2930,7 +2993,6 @@ struct Index {
     this.clearLongPressTimer();
     this.stopKeyRepeat();
     this.stopPolling();
-    this.stopInboxPolling();
     this.pendingInboxItems = [];
     this.rdpInboxItems = [];
     this.releaseAllStickyMods();
@@ -3839,27 +3901,39 @@ struct Index {
                 .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
 
+                // 局域网安全文件 / 配对按钮（无需连接屏幕共享）
+                Stack() {
+                  SymbolGlyph($r('sys.symbol.folder_fill'))
+                    .fontSize(19)
+                    .fontColor(['#059669'])
+                }
+                .width(40)
+                .height(40)
+                .borderRadius(20)
+                .backgroundColor('#ECFDF5')
+                .onClick(() => this.openLanFileModal(item.host, item.alias || 'Mac'))
+
                 // 快速连接闪电按钮
                 Stack() {
                   SymbolGlyph($r('sys.symbol.bolt_fill'))
                     .fontSize(22)
                     .fontColor(['#0A59F7'])
                 }
-                .width(44)
-                .height(44)
-                .borderRadius(22)
+                .width(40)
+                .height(40)
+                .borderRadius(20)
                 .backgroundColor('#EFF6FF')
                 .onClick(() => this.quickConnectProfile(item))
 
                 // 更多 / 编辑按钮
                 Stack() {
                   SymbolGlyph($r('sys.symbol.dot_grid_2x2'))
-                    .fontSize(20)
+                    .fontSize(19)
                     .fontColor(['#374151'])
                 }
-                .width(44)
-                .height(44)
-                .borderRadius(22)
+                .width(40)
+                .height(40)
+                .borderRadius(20)
                 .backgroundColor('#F3F4F6')
                 .onClick(() => this.openEditHostModal(this.findHostIndex(item), item))
               }
@@ -3983,24 +4057,35 @@ struct Index {
                 .layoutWeight(1)
 
                 Stack() {
+                  SymbolGlyph($r('sys.symbol.folder_fill'))
+                    .fontSize(19)
+                    .fontColor(['#059669'])
+                }
+                .width(40)
+                .height(40)
+                .borderRadius(20)
+                .backgroundColor('#ECFDF5')
+                .onClick(() => this.openLanFileModal(item.host, item.alias || 'Windows'))
+
+                Stack() {
                   SymbolGlyph($r('sys.symbol.bolt_fill'))
                     .fontSize(22)
                     .fontColor(['#0A59F7'])
                 }
-                .width(44)
-                .height(44)
-                .borderRadius(22)
+                .width(40)
+                .height(40)
+                .borderRadius(20)
                 .backgroundColor('#EFF6FF')
                 .onClick(() => this.quickConnectRdp(item))
 
                 Stack() {
                   SymbolGlyph($r('sys.symbol.dot_grid_2x2'))
-                    .fontSize(20)
+                    .fontSize(19)
                     .fontColor(['#374151'])
                 }
-                .width(44)
-                .height(44)
-                .borderRadius(22)
+                .width(40)
+                .height(40)
+                .borderRadius(20)
                 .backgroundColor('#F3F4F6')
                 .onClick(() => this.openEditRdpModal(this.findRdpHostIndex(item), item))
               }
@@ -5584,7 +5669,7 @@ struct Index {
         })
       }
 
-      if (this.showFileModal && (this.connected || this.sshActive)) {
+      if (this.showFileModal) {
         FileTransferSheet({
           rdpShareMode: this.rdpShareMode,
           macFsMode: this.macFsMode,
@@ -5624,11 +5709,11 @@ struct Index {
             if (this.macFsToken) {
               this.loadMacFsDir(this.macFsPath);
             } else {
-              MacFileClient.ping(this.host.trim()).then((ok: boolean) => { this.macFsOnline = ok; });
+              MacFileClient.ping(this.getActiveFsHost()).then((ok: boolean) => { this.macFsOnline = ok; });
             }
           },
           onRedetectMacFs: () => {
-            MacFileClient.ping(this.host.trim()).then((ok: boolean) => {
+            MacFileClient.ping(this.getActiveFsHost()).then((ok: boolean) => {
               this.macFsOnline = ok;
               if (ok && this.macFsToken) this.loadMacFsDir(this.macFsPath);
             });
@@ -5662,16 +5747,16 @@ struct Index {
         })
       }
 
-      // Mac Finder 一键推送到手机：实时浮窗接收条（支持单文件与多文件批量保存 + 实时进度）
-      if (this.connected && !this.sshActive && this.activeSessionKind === 'mac' && this.pendingInboxItems.length > 0) {
+      // 局域网安全文件服务（Mac / Windows 离线待发队列）：首页与会话中均可实时浮窗接收
+      if (!this.sshActive && this.pendingInboxItems.length > 0) {
         Column({ space: 6 }) {
           Row({ space: 6 }) {
             Column({ space: 2 }) {
               Text(this.inboxDownloadingId
                 ? `正在下载${this.inboxBatchLabel ? ' ' + this.inboxBatchLabel : ''} (${this.inboxDlTotal > 0 ? Math.min(100, Math.round(this.inboxDlReceived * 100 / this.inboxDlTotal)) : 0}%)`
                 : (this.pendingInboxItems.length > 1
-                  ? `Mac 发来 ${this.pendingInboxItems.length} 个文件 · 共 ${this.formatBytes(this.totalInboxBytes())}`
-                  : 'Mac 发来文件'))
+                  ? `${this.inboxSourceLabel} 发来 ${this.pendingInboxItems.length} 个文件 · 共 ${this.formatBytes(this.totalInboxBytes())}`
+                  : `${this.inboxSourceLabel} 发来文件`))
                 .fontSize(11)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#93C5FD')

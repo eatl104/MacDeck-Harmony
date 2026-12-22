@@ -3,11 +3,15 @@ $menuTitle = "发送到 MacDeck 手机"
 $installDir = Join-Path $env:LOCALAPPDATA "MacDeck"
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
-$srcScript = Join-Path $PSScriptRoot "send_to_macdeck.ps1"
-$dstScript = Join-Path $installDir "send_to_macdeck.ps1"
-Copy-Item -LiteralPath $srcScript -Destination $dstScript -Force
+$srcSend = Join-Path $PSScriptRoot "send_to_macdeck.ps1"
+$dstSend = Join-Path $installDir "send_to_macdeck.ps1"
+Copy-Item -LiteralPath $srcSend -Destination $dstSend -Force
 
-$psCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $dstScript + '" "%1"'
+$srcSrv = Join-Path $PSScriptRoot "win_fileserver.ps1"
+$dstSrv = Join-Path $installDir "win_fileserver.ps1"
+Copy-Item -LiteralPath $srcSrv -Destination $dstSrv -Force
+
+$psCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $dstSend + '" "%1"'
 
 # 1. File right-click menu (HKCU, no Admin required)
 $fileKey = "HKCU:\Software\Classes\*\shell\SendToMacDeck"
@@ -29,12 +33,26 @@ $lnkPath = Join-Path $sendToDir "$menuTitle.lnk"
 $wsh = New-Object -ComObject WScript.Shell
 $sc = $wsh.CreateShortcut($lnkPath)
 $sc.TargetPath = "powershell.exe"
-$sc.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $dstScript + '"'
+$sc.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $dstSend + '"'
 $sc.IconLocation = "shell32.dll,259"
 $sc.Save()
 
+# 4. Register HKCU Run autostart for local HTTPS companion file server (no Admin required)
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$srvCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $dstSrv + '"'
+Set-ItemProperty -Path $runKey -Name "MacDeckFileServer" -Value $srvCmd
+
+# 5. Initialize TLS cert & config, then start background HTTPS server
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dstSrv -EnsureOnly
+Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", $dstSrv) -WindowStyle Hidden
+
 Write-Host ""
-Write-Host "[完成] 已安装「$menuTitle」右键菜单！" -ForegroundColor Green
-Write-Host "  - 单文件/文件夹：右键 -> 「$menuTitle」"
-Write-Host "  - 多选文件：右键 -> 发送到 -> 「$menuTitle」"
+Write-Host "[完成] 已安装「$menuTitle」右键菜单 + 局域网待发队列服务！" -ForegroundColor Green
+Write-Host "  - 已连接 RDP 时：右键 -> 「$menuTitle」 直接走共享盘秒传"
+Write-Host "  - 未连接 RDP 时：右键 -> 「$menuTitle」 自动入队，打开手机 MacDeck 即自动弹出接收"
+Write-Host ""
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dstSrv -ShowToken
+Write-Host ""
+Write-Host "[首次配对] 在手机 MacDeck 首页点击该 Windows 主机卡片右侧的「文件夹」图标，粘贴上面的 Token 即可完成一次性配对。" -ForegroundColor Yellow
+Write-Host "  (若 Windows 防火墙弹窗，请勾选「专用网络」并点击「允许访问」)"
 Write-Host ""
