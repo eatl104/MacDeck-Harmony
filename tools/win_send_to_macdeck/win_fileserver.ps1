@@ -601,13 +601,21 @@ public class MacDeckWinServer
                             if (n <= 0) break;
                             pos += n;
                         }
-                        string bodyStr = Encoding.UTF8.GetString(bodyBytes, 0, pos);
-                        var js = new JavaScriptSerializer();
-                        var payload = js.Deserialize<Dictionary<string, object>>(bodyStr) ?? new Dictionary<string, object>();
+                        string bodyStr = pos > 0 ? Encoding.UTF8.GetString(bodyBytes, 0, pos) : "";
+                        Dictionary<string, object> payload = new Dictionary<string, object>();
+                        if (!string.IsNullOrWhiteSpace(bodyStr))
+                        {
+                            try
+                            {
+                                var js = new JavaScriptSerializer();
+                                payload = js.Deserialize<Dictionary<string, object>>(bodyStr) ?? new Dictionary<string, object>();
+                            }
+                            catch {}
+                        }
 
                         if (path == "/api/inbox/ack")
                         {
-                            string id = payload.ContainsKey("id") ? Convert.ToString(payload["id"]) : "";
+                            string id = qs.ContainsKey("id") ? qs["id"] : (payload.ContainsKey("id") ? Convert.ToString(payload["id"]) : "");
                             lock (_inboxLock)
                             {
                                 var items = ReadInboxPruned();
@@ -615,7 +623,7 @@ public class MacDeckWinServer
                                 foreach (var it in items)
                                 {
                                     string itId = it.ContainsKey("id") ? Convert.ToString(it["id"]) : "";
-                                    if (itId == id)
+                                    if (!string.IsNullOrEmpty(id) && itId == id)
                                     {
                                         string rel = it.ContainsKey("relPath") ? Convert.ToString(it["relPath"]) : "";
                                         string full = SafeResolve(rel);
@@ -630,7 +638,7 @@ public class MacDeckWinServer
                         }
                         else
                         {
-                            string rel = payload.ContainsKey("path") ? Convert.ToString(payload["path"]) : "";
+                            string rel = qs.ContainsKey("path") ? qs["path"] : (payload.ContainsKey("path") ? Convert.ToString(payload["path"]) : "");
                             string target = SafeResolve(rel);
                             if (target == null) { SendJson(ssl, 403, new { ok = false, error = "Invalid path" }); return; }
                             Directory.CreateDirectory(target);
