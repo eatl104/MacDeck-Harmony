@@ -42,7 +42,11 @@ $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $srvCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $dstSrv + '"'
 Set-ItemProperty -Path $runKey -Name "MacDeckFileServer" -Value $srvCmd
 
-# 5. Initialize TLS cert & config, then start background HTTPS server
+# 5. Stop any old win_fileserver.ps1, refresh TLS cert & config, then start background HTTPS server
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*win_fileserver.ps1*" } | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
+Start-Sleep -Milliseconds 300
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dstSrv -EnsureOnly
 Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", $dstSrv) -WindowStyle Hidden
 

@@ -122,6 +122,10 @@ function Ensure-TlsCert {
                     $needNew = $true
                 }
             }
+            $bcExt = $cert.Extensions | Where-Object { $_.Oid.Value -eq "2.5.29.19" } | Select-Object -First 1
+            if ($null -eq $bcExt -or -not ($bcExt -is [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]) -or -not $bcExt.CertificateAuthority) {
+                $needNew = $true
+            }
         } catch {
             $needNew = $true
         }
@@ -139,9 +143,10 @@ function Ensure-TlsCert {
             -KeyAlgorithm RSA `
             -KeyLength 2048 `
             -HashAlgorithm SHA256 `
+            -KeyUsage DigitalSignature,KeyEncipherment,CertSign `
             -KeyExportPolicy Exportable `
             -NotAfter (Get-Date).AddYears(3) `
-            -TextExtension @($sanStr)
+            -TextExtension @($sanStr, "2.5.29.19={text}CA=true", "2.5.29.37={text}1.3.6.1.5.5.7.3.1")
     }
 
     # Export PEM for TOFU pinning
@@ -455,7 +460,7 @@ public class MacDeckWinServer
                     }
                     if (method == "GET" && path == "/api/cert")
                     {
-                        SendResponse(ssl, 200, "OK", "application/x-pem-file", Encoding.UTF8.GetBytes(_certPem));
+                        SendJson(ssl, 200, new { ok = true, pem = _certPem, fingerprint = _fingerprint });
                         return;
                     }
 
