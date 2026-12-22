@@ -12,11 +12,45 @@ namespace {
 macshare::SshClient& ssh_singleton();
 
 std::string get_utf8(napi_env env, napi_value val) {
+    napi_valuetype vt = napi_undefined;
+    if (napi_typeof(env, val, &vt) != napi_ok || vt != napi_string) return "";
     size_t len = 0;
-    napi_get_value_string_utf8(env, val, nullptr, 0, &len);
-    std::string s(len, '\0');
-    napi_get_value_string_utf8(env, val, s.data(), len + 1, &len);
+    if (napi_get_value_string_utf8(env, val, nullptr, 0, &len) != napi_ok || len == 0) return "";
+    std::string s(len + 1, '\0');
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, val, s.data(), s.size(), &copied) != napi_ok) return "";
+    s.resize(copied);
     return s;
+}
+
+int32_t get_int32(napi_env env, napi_value val, int32_t def) {
+    napi_valuetype vt = napi_undefined;
+    int32_t out = def;
+    if (napi_typeof(env, val, &vt) == napi_ok && vt == napi_number &&
+        napi_get_value_int32(env, val, &out) == napi_ok) {
+        return out;
+    }
+    return def;
+}
+
+double get_double(napi_env env, napi_value val, double def) {
+    napi_valuetype vt = napi_undefined;
+    double out = def;
+    if (napi_typeof(env, val, &vt) == napi_ok && vt == napi_number &&
+        napi_get_value_double(env, val, &out) == napi_ok) {
+        return out;
+    }
+    return def;
+}
+
+bool get_bool(napi_env env, napi_value val, bool def) {
+    napi_valuetype vt = napi_undefined;
+    bool out = def;
+    if (napi_typeof(env, val, &vt) == napi_ok && vt == napi_boolean &&
+        napi_get_value_bool(env, val, &out) == napi_ok) {
+        return out;
+    }
+    return def;
 }
 
 napi_value NapiConnect(napi_env env, napi_callback_info info) {
@@ -35,27 +69,14 @@ napi_value NapiConnect(napi_env env, napi_callback_info info) {
             : macshare::VideoCodec::kHevc;
     }
     if (argc >= 5) {
-        double sc = 0.5;
-        napi_get_value_double(env, args[4], &sc);
+        double sc = get_double(env, args[4], 0.5);
         if (sc >= 0.25 && sc <= 1.0) cfg.scale = static_cast<float>(sc);
     }
-    if (argc >= 6) {
-        bool vdisp = false;
-        napi_get_value_bool(env, args[5], &vdisp);
-        cfg.use_virtual_display = vdisp;
-    }
-    if (argc >= 7) {
-        bool audio = false;
-        napi_get_value_bool(env, args[6], &audio);
-        cfg.enable_audio = audio;
-    }
-    if (argc >= 8) {
-        bool udp_log = false;
-        napi_get_value_bool(env, args[7], &udp_log);
-        cfg.enable_udp_log = udp_log;
-    }
+    if (argc >= 6) cfg.use_virtual_display = get_bool(env, args[5], false);
+    if (argc >= 7) cfg.enable_audio = get_bool(env, args[6], false);
+    if (argc >= 8) cfg.enable_udp_log = get_bool(env, args[7], false);
 
-    bool ok = macshare::AppController::instance().connect(cfg);
+    bool ok = !cfg.host.empty() && macshare::AppController::instance().connect(cfg);
     napi_value ret;
     napi_get_boolean(env, ok, &ret);
     return ret;
@@ -69,31 +90,24 @@ napi_value NapiConnectRdp(napi_env env, napi_callback_info info) {
     macshare::RdpConnectConfig cfg;
     if (argc >= 1) cfg.host = get_utf8(env, args[0]);
     if (argc >= 2) {
-        int32_t port = 3389;
-        napi_get_value_int32(env, args[1], &port);
-        cfg.port = port;
+        int32_t port = get_int32(env, args[1], 3389);
+        cfg.port = (port > 0 && port <= 65535) ? port : 3389;
     }
     if (argc >= 3) cfg.username = get_utf8(env, args[2]);
     if (argc >= 4) cfg.password = get_utf8(env, args[3]);
     if (argc >= 5) cfg.domain = get_utf8(env, args[4]);
     if (argc >= 6) {
-        int32_t w = 0;
-        napi_get_value_int32(env, args[5], &w);
+        int32_t w = get_int32(env, args[5], 0);
         cfg.width = w > 0 ? static_cast<uint32_t>(w) : 0;
     }
     if (argc >= 7) {
-        int32_t h = 0;
-        napi_get_value_int32(env, args[6], &h);
+        int32_t h = get_int32(env, args[6], 0);
         cfg.height = h > 0 ? static_cast<uint32_t>(h) : 0;
     }
-    if (argc >= 8) {
-        cfg.expected_fingerprint = get_utf8(env, args[7]);
-    }
-    if (argc >= 9) {
-        cfg.share_dir = get_utf8(env, args[8]);
-    }
+    if (argc >= 8) cfg.expected_fingerprint = get_utf8(env, args[7]);
+    if (argc >= 9) cfg.share_dir = get_utf8(env, args[8]);
 
-    bool ok = macshare::AppController::instance().connect_rdp(cfg);
+    bool ok = !cfg.host.empty() && macshare::AppController::instance().connect_rdp(cfg);
     napi_value ret;
     napi_get_boolean(env, ok, &ret);
     return ret;

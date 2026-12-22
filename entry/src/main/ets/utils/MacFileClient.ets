@@ -24,15 +24,20 @@ export interface MacFileOpResult {
   error: string;
 }
 
-export interface MacFileDownloadResult {
+export interface MacCertPinResult {
   ok: boolean;
-  statusCode: number;
-  data: ArrayBuffer | null;
+  fingerprint: string;
   error: string;
 }
 
 interface PingResponse {
   ok?: boolean;
+  fingerprint?: string;
+}
+
+interface CertResponse {
+  pem?: string;
+  fingerprint?: string;
 }
 
 interface ListResponse {
@@ -54,10 +59,56 @@ interface ClipboardTextResponse {
 }
 
 export const MAC_FILE_SERVER_PORT: number = 15910;
+const UPLOAD_CHUNK_BYTES: number = 2 * 1024 * 1024; // 2 MB constant memory per chunk
 
 export class MacFileClient {
+  private static caBaseDir: string = '/data/storage/el2/base/haps/entry/files';
+
+  static setCaDir(dir: string): void {
+    if (dir && dir.length > 0) {
+      MacFileClient.caBaseDir = dir;
+    }
+  }
+
+  private static sanitizeHost(host: string): string {
+    return host.trim().replace(/[^a-zA-Z0-9._-]/g, '_');
+  }
+
+  static caPathFor(host: string): string {
+    return `${MacFileClient.caBaseDir}/macfs_ca_${MacFileClient.sanitizeHost(host)}.pem`;
+  }
+
+  static hasPinnedCert(host: string): boolean {
+    if (!host.trim()) return false;
+    try {
+      return fileIo.accessSync(MacFileClient.caPathFor(host));
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  static clearPinnedCert(host: string): void {
+    if (!host.trim()) return;
+    try {
+      const p = MacFileClient.caPathFor(host);
+      if (fileIo.accessSync(p)) {
+        fileIo.unlinkSync(p);
+      }
+    } catch (_e) {}
+  }
+
   private static baseUrl(host: string, port: number = MAC_FILE_SERVER_PORT): string {
     return `https://${host.trim()}:${port}`;
+  }
+
+  private static applyTlsOptions(host: string, opts: http.HttpRequestOptions, allowTofuBootstrap: boolean = false): void {
+    const caPath = MacFileClient.caPathFor(host);
+    if (MacFileClient.hasPinnedCert(host)) {
+      opts.caPath = caPath;
+      opts.remoteValidation = 'system';
+    } else if (allowTofuBootstrap) {
+      opts.remoteValidation = 'skip';
+    }
   }
 
   private static parseErr(raw: Object | undefined, fallback: string): string {
@@ -70,16 +121,45 @@ export class MacFileClient {
     return fallback;
   }
 
-  static async ping(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<boolean> {
+  static async fetchAndPinCert(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<MacCertPinResult> {
     const req = http.createHttp();
     try {
-      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/ping`, {
+      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/cert`, {
         method: http.RequestMethod.GET,
-        connectTimeout: 1500,
-        readTimeout: 1500,
+        connectTimeout: 2500,
+        readTimeout: 3000,
         remoteValidation: 'skip',
         expectDataType: http.HttpDataType.STRING
       });
+      if (res.responseCode === 200 && typeof res.result === 'string') {
+        const parsed = JSON.parse(res.result) as CertResponse;
+        if (parsed.pem && parsed.pem.indexOf('BEGIN CERTIFICATE') >= 0) {
+          const p = MacFileClient.caPathFor(host);
+          const f = fileIo.openSync(p, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+          fileIo.writeSync(f.fd, parsed.pem);
+          fileIo.closeSync(f);
+          return { ok: true, fingerprint: parsed.fingerprint ? parsed.fingerprint : '', error: '' };
+        }
+      }
+      return { ok: false, fingerprint: '', error: '获取服务器证书失败' };
+    } catch (_e) {
+      return { ok: false, fingerprint: '', error: '无法连接 Mac 安全文件服务' };
+    } finally {
+      req.destroy();
+    }
+  }
+
+  static async ping(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<boolean> {
+    const req = http.createHttp();
+    try {
+      const opts: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        connectTimeout: 1500,
+        readTimeout: 1500,
+        expectDataType: http.HttpDataType.STRING
+      };
+      MacFileClient.applyTlsOptions(host, opts, true);
+      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/ping`, opts);
       if (res.responseCode === 200 && typeof res.result === 'string') {
         const parsed = JSON.parse(res.result) as PingResponse;
         return parsed.ok === true;
@@ -94,17 +174,21 @@ export class MacFileClient {
 
   static async listDir(host: string, token: string, relPath: string,
                        port: number = MAC_FILE_SERVER_PORT): Promise<MacFileListResult> {
+    if (!MacFileClient.hasPinnedCert(host)) {
+      await MacFileClient.fetchAndPinCert(host, port);
+    }
     const req = http.createHttp();
     try {
       const url = `${MacFileClient.baseUrl(host, port)}/api/list?path=${encodeURIComponent(relPath)}`;
-      const res = await req.request(url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: { 'X-MacDeck-Token': token },
         connectTimeout: 5000,
         readTimeout: 10000,
-        remoteValidation: 'skip',
         expectDataType: http.HttpDataType.STRING
-      });
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(url, opts);
       if (res.responseCode === 200 && typeof res.result === 'string') {
         const parsed = JSON.parse(res.result) as ListResponse;
         return {
@@ -128,19 +212,71 @@ export class MacFileClient {
         statusCode: 0,
         path: relPath,
         entries: [],
-        error: '无法连接 Mac 安全文件服务 (HTTPS:15910)'
+        error: 'TLS 证书校验未通过或无法连接 Mac 安全文件服务 (HTTPS:15910)'
       };
     } finally {
       req.destroy();
     }
   }
 
-  static async uploadBytes(host: string, token: string, relPath: string, data: ArrayBuffer,
-                           port: number = MAC_FILE_SERVER_PORT): Promise<MacFileOpResult> {
+  static async uploadFromUri(
+    host: string,
+    token: string,
+    relPath: string,
+    localUri: string,
+    onProgress?: (sent: number, total: number) => void,
+    port: number = MAC_FILE_SERVER_PORT
+  ): Promise<MacFileOpResult> {
+    if (!MacFileClient.hasPinnedCert(host)) {
+      await MacFileClient.fetchAndPinCert(host, port);
+    }
+    let src: fileIo.File | null = null;
+    try {
+      src = fileIo.openSync(localUri, fileIo.OpenMode.READ_ONLY);
+      const totalSize = fileIo.statSync(src.fd).size;
+      if (totalSize === 0) {
+        const emptyRes = await MacFileClient.putChunk(host, token, relPath, new ArrayBuffer(0), 0, false, port);
+        if (onProgress && emptyRes.ok) onProgress(0, 0);
+        return emptyRes;
+      }
+
+      let offset = 0;
+      const chunkBuf = new ArrayBuffer(Math.min(UPLOAD_CHUNK_BYTES, totalSize));
+      while (offset < totalSize) {
+        const toRead = Math.min(chunkBuf.byteLength, totalSize - offset);
+        const n = fileIo.readSync(src.fd, chunkBuf, { offset: offset, length: toRead });
+        if (n <= 0) break;
+        const payload = (n === chunkBuf.byteLength) ? chunkBuf : chunkBuf.slice(0, n);
+        const res = await MacFileClient.putChunk(host, token, relPath, payload, offset, offset > 0, port);
+        if (!res.ok) {
+          return res;
+        }
+        offset += n;
+        if (onProgress) onProgress(offset, totalSize);
+      }
+      return { ok: true, statusCode: 200, error: '' };
+    } catch (_e) {
+      return { ok: false, statusCode: 0, error: '读取本地文件或流式上传失败' };
+    } finally {
+      if (src) {
+        try { fileIo.closeSync(src); } catch (_e2) {}
+      }
+    }
+  }
+
+  private static async putChunk(
+    host: string,
+    token: string,
+    relPath: string,
+    data: ArrayBuffer,
+    offset: number,
+    append: boolean,
+    port: number
+  ): Promise<MacFileOpResult> {
     const req = http.createHttp();
     try {
-      const url = `${MacFileClient.baseUrl(host, port)}/api/file?path=${encodeURIComponent(relPath)}`;
-      const res = await req.request(url, {
+      const url = `${MacFileClient.baseUrl(host, port)}/api/file?path=${encodeURIComponent(relPath)}&offset=${offset}&append=${append ? 1 : 0}`;
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.PUT,
         header: {
           'X-MacDeck-Token': token,
@@ -149,9 +285,10 @@ export class MacFileClient {
         extraData: data,
         connectTimeout: 10000,
         readTimeout: 120000,
-        remoteValidation: 'skip',
         expectDataType: http.HttpDataType.STRING
-      });
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(url, opts);
       if (res.responseCode === 200) {
         return { ok: true, statusCode: 200, error: '' };
       }
@@ -175,6 +312,9 @@ export class MacFileClient {
     onProgress?: (received: number, total: number) => void,
     port: number = MAC_FILE_SERVER_PORT
   ): Promise<MacFileOpResult> {
+    if (!MacFileClient.hasPinnedCert(host)) {
+      await MacFileClient.fetchAndPinCert(host, port);
+    }
     const req = http.createHttp();
     let writeErr = '';
     let receivedBytes = 0;
@@ -194,13 +334,14 @@ export class MacFileClient {
           onProgress(info.receiveSize, info.totalSize);
         });
       }
-      const code = await req.requestInStream(url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: { 'X-MacDeck-Token': token },
         connectTimeout: 10000,
-        readTimeout: 600000,
-        remoteValidation: 'skip'
-      });
+        readTimeout: 600000
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const code = await req.requestInStream(url, opts);
       if (writeErr) {
         return { ok: false, statusCode: code, error: writeErr };
       }
@@ -210,39 +351,10 @@ export class MacFileClient {
       }
       return { ok: false, statusCode: code, error: `下载失败 (${code})` };
     } catch (_e) {
-      return { ok: false, statusCode: 0, error: '下载连接中断' };
+      return { ok: false, statusCode: 0, error: '下载连接中断或证书校验失败' };
     } finally {
       req.off('dataReceive');
       req.off('dataReceiveProgress');
-      req.destroy();
-    }
-  }
-
-  static async downloadBytes(host: string, token: string, relPath: string,
-                             port: number = MAC_FILE_SERVER_PORT): Promise<MacFileDownloadResult> {
-    const req = http.createHttp();
-    try {
-      const url = `${MacFileClient.baseUrl(host, port)}/api/file?path=${encodeURIComponent(relPath)}`;
-      const res = await req.request(url, {
-        method: http.RequestMethod.GET,
-        header: { 'X-MacDeck-Token': token },
-        connectTimeout: 10000,
-        readTimeout: 120000,
-        remoteValidation: 'skip',
-        expectDataType: http.HttpDataType.ARRAY_BUFFER
-      });
-      if (res.responseCode === 200 && res.result instanceof ArrayBuffer) {
-        return { ok: true, statusCode: 200, data: res.result, error: '' };
-      }
-      return {
-        ok: false,
-        statusCode: res.responseCode,
-        data: null,
-        error: `下载失败 (${res.responseCode})`
-      };
-    } catch (_e) {
-      return { ok: false, statusCode: 0, data: null, error: '下载连接中断' };
-    } finally {
       req.destroy();
     }
   }
@@ -252,14 +364,15 @@ export class MacFileClient {
     const req = http.createHttp();
     try {
       const url = `${MacFileClient.baseUrl(host, port)}/api/mkdir?path=${encodeURIComponent(relPath)}`;
-      const res = await req.request(url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.POST,
         header: { 'X-MacDeck-Token': token },
         connectTimeout: 5000,
         readTimeout: 10000,
-        remoteValidation: 'skip',
         expectDataType: http.HttpDataType.STRING
-      });
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(url, opts);
       if (res.responseCode === 200) return { ok: true, statusCode: 200, error: '' };
       return { ok: false, statusCode: res.responseCode, error: MacFileClient.parseErr(res.result, '创建失败') };
     } catch (_e) {
@@ -274,14 +387,15 @@ export class MacFileClient {
     const req = http.createHttp();
     try {
       const url = `${MacFileClient.baseUrl(host, port)}/api/file?path=${encodeURIComponent(relPath)}`;
-      const res = await req.request(url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.DELETE,
         header: { 'X-MacDeck-Token': token },
         connectTimeout: 5000,
         readTimeout: 10000,
-        remoteValidation: 'skip',
         expectDataType: http.HttpDataType.STRING
-      });
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(url, opts);
       if (res.responseCode === 200) return { ok: true, statusCode: 200, error: '' };
       return { ok: false, statusCode: res.responseCode, error: MacFileClient.parseErr(res.result, '删除失败') };
     } catch (_e) {
@@ -293,17 +407,18 @@ export class MacFileClient {
 
   static async pollInbox(host: string, token: string,
                          port: number = MAC_FILE_SERVER_PORT): Promise<MacInboxItem[]> {
-    if (!host.trim() || !token.trim()) return [];
+    if (!host.trim() || !token.trim() || !MacFileClient.hasPinnedCert(host)) return [];
     const req = http.createHttp();
     try {
-      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/inbox`, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: { 'X-MacDeck-Token': token },
         connectTimeout: 2000,
         readTimeout: 3000,
-        remoteValidation: 'skip',
         expectDataType: http.HttpDataType.STRING
-      });
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/inbox`, opts);
       if (res.responseCode === 200 && typeof res.result === 'string') {
         const parsed = JSON.parse(res.result) as InboxResponse;
         return Array.isArray(parsed.items) ? parsed.items : [];
@@ -321,14 +436,15 @@ export class MacFileClient {
     const req = http.createHttp();
     try {
       const url = `${MacFileClient.baseUrl(host, port)}/api/inbox/ack?id=${encodeURIComponent(id)}`;
-      const res = await req.request(url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.POST,
         header: { 'X-MacDeck-Token': token },
         connectTimeout: 3000,
         readTimeout: 5000,
-        remoteValidation: 'skip',
         expectDataType: http.HttpDataType.STRING
-      });
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(url, opts);
       return res.responseCode === 200;
     } catch (_e) {
       return false;
@@ -340,16 +456,20 @@ export class MacFileClient {
   static async getClipboardText(host: string, token: string,
                                 port: number = MAC_FILE_SERVER_PORT): Promise<string> {
     if (!host.trim() || !token.trim()) return '';
+    if (!MacFileClient.hasPinnedCert(host)) {
+      await MacFileClient.fetchAndPinCert(host, port);
+    }
     const req = http.createHttp();
     try {
-      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/clipboard?type=text`, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: { 'X-MacDeck-Token': token },
         connectTimeout: 2500,
         readTimeout: 4000,
-        remoteValidation: 'skip',
         expectDataType: http.HttpDataType.STRING
-      });
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/clipboard?type=text`, opts);
       if (res.responseCode === 200 && typeof res.result === 'string') {
         const parsed = JSON.parse(res.result) as ClipboardTextResponse;
         return parsed.text ? parsed.text : '';
@@ -365,16 +485,20 @@ export class MacFileClient {
   static async getClipboardImage(host: string, token: string,
                                  port: number = MAC_FILE_SERVER_PORT): Promise<ArrayBuffer | null> {
     if (!host.trim() || !token.trim()) return null;
+    if (!MacFileClient.hasPinnedCert(host)) {
+      await MacFileClient.fetchAndPinCert(host, port);
+    }
     const req = http.createHttp();
     try {
-      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/clipboard?type=image`, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: { 'X-MacDeck-Token': token },
         connectTimeout: 3000,
         readTimeout: 10000,
-        remoteValidation: 'skip',
         expectDataType: http.HttpDataType.ARRAY_BUFFER
-      });
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/clipboard?type=image`, opts);
       if (res.responseCode === 200 && res.result instanceof ArrayBuffer && res.result.byteLength > 0) {
         return res.result;
       }

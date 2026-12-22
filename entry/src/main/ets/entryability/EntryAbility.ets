@@ -1,6 +1,7 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { systemShare } from '@kit.ShareKit';
+import macshare from 'libmacshare.so';
 
 export interface IncomingShareItem {
   uri: string;
@@ -68,5 +69,21 @@ export default class EntryAbility extends UIAbility {
         return;
       }
     });
+  }
+
+  onWindowStageDestroy(): void {
+    try {
+      macshare.sftpDisconnect();
+      macshare.sshDisconnect();
+      macshare.disconnect();
+    } catch (_e) {}
+  }
+
+  onDestroy(): void {
+    try {
+      macshare.sftpDisconnect();
+      macshare.sshDisconnect();
+      macshare.disconnect();
+    } catch (_e) {}
   }
 }

@@ -20,6 +20,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -46,6 +47,7 @@ LOG_PATH = os.path.join(APP_DIR, "fileserver.log")
 
 DEFAULT_PORT = 15910
 DEFAULT_ROOT = os.path.expanduser("~/MacDeckShare")
+DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
 LAUNCH_LABEL = "com.eatl104.macdeck.fileserver"
 LAUNCH_PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{LAUNCH_LABEL}.plist")
 QUICK_ACTION_NAME = "发送到 MacDeck 手机"
@@ -104,15 +106,59 @@ def load_or_create_config(custom_root=None, custom_port=None, reset_token=False)
     return cfg
 
 
-def ensure_tls_cert():
+def collect_local_ips():
+    ips = {"127.0.0.1"}
+    try:
+        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("inet "):
+                parts = line.split()
+                if len(parts) >= 2:
+                    ip = parts[1]
+                    if is_lan_ip(ip):
+                        ips.add(ip)
+    except Exception:
+        pass
+    lan = get_lan_ip()
+    if lan:
+        ips.add(lan)
+    return sorted(ips)
+
+
+def get_cert_fingerprint():
+    if not os.path.exists(CERT_PATH):
+        return ""
+    try:
+        with open(CERT_PATH, "r", encoding="utf-8") as f:
+            pem = f.read()
+        der = ssl.PEM_cert_to_DER_cert(pem)
+        h = hashlib.sha256(der).hexdigest().upper()
+        return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+    except Exception:
+        return ""
+
+
+def ensure_tls_cert(force_regen=False):
     ensure_app_dir()
-    if os.path.exists(CERT_PATH) and os.path.exists(KEY_PATH):
-        return
+    if not force_regen and os.path.exists(CERT_PATH) and os.path.exists(KEY_PATH):
+        # Regenerate once if existing cert lacks IP SAN for strict TLS verification
+        try:
+            chk = subprocess.run(
+                ["openssl", "x509", "-in", CERT_PATH, "-noout", "-ext", "subjectAltName"],
+                capture_output=True, text=True, timeout=3
+            )
+            if "IP Address:" in chk.stdout:
+                return
+        except Exception:
+            return
+    san = ",".join(f"IP:{ip}" for ip in collect_local_ips())
     cmd = [
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", KEY_PATH, "-out", CERT_PATH,
         "-days", "1095",
-        "-subj", "/CN=MacDeck-Local-FileServer"
+        "-subj", "/CN=MacDeck-Local-FileServer",
+        "-addext", f"subjectAltName={san}"
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -301,8 +347,23 @@ def make_handler(cfg):
                 self._send_json(200, {
                     "ok": True,
                     "tls": True,
+                    "fingerprint": get_cert_fingerprint(),
                     "rootName": os.path.basename(root_real) or "MacDeckShare"
                 })
+                return
+
+            if parsed.path == "/api/cert":
+                if not self._check_lan_and_auth(require_token=False):
+                    return
+                try:
+                    with open(CERT_PATH, "r", encoding="utf-8") as f:
+                        pem = f.read()
+                    self._send_json(200, {
+                        "pem": pem,
+                        "fingerprint": get_cert_fingerprint()
+                    })
+                except OSError:
+                    self._send_json(500, {"error": "无法读取证书"})
                 return
 
             if not self._check_lan_and_auth(require_token=True):
@@ -455,9 +516,18 @@ def make_handler(cfg):
                 return
 
             content_len = int(self.headers.get("Content-Length", "0") or "0")
+            max_upload = int(cfg.get("max_upload_bytes", DEFAULT_MAX_UPLOAD_BYTES))
+            is_append = qs.get("append", ["0"])[0] == "1"
+            offset = int(qs.get("offset", ["0"])[0] or "0")
+            if content_len < 0 or offset < 0 or (offset + content_len) > max_upload:
+                self._send_json(413, {"error": f"文件超出单文件上限 ({max_upload // (1024 * 1024)} MB)"})
+                return
             try:
                 remaining = content_len
-                with open(target, "wb") as f:
+                mode = "r+b" if (is_append and os.path.exists(target)) else "wb"
+                with open(target, mode) as f:
+                    if is_append and offset > 0:
+                        f.seek(offset)
                     while remaining > 0:
                         chunk = self.rfile.read(min(65536, remaining))
                         if not chunk:

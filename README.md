@@ -1,6 +1,6 @@
 # MacDeck
 
-面向 **HarmonyOS NEXT（API 12+）** 的原生 C++ + ArkTS 全能远程桌面与终端客户端，一台手机/折叠屏即可流畅控制 **macOS、Windows 与 Linux** 设备。
+面向 **HarmonyOS NEXT（API 19+ / HarmonyOS 5.1.1+）** 的原生 C++ + ArkTS 全能远程桌面与终端客户端，一台手机/折叠屏即可流畅控制 **macOS、Windows 与 Linux** 设备。
 
 ## 核心特性
 
@@ -23,12 +23,18 @@
 - **双触控模式**：支持模拟触控板（灵敏度 50%–300%、双指滚轮 50%–2000% 默认 1000%、反转滚轮）与直接触控（长按右键），以及双指捏合缩放与防误触只读模式。
 - **三态浮动虚拟键盘**：
   - **贴边把手**：右边缘低透明度小巧把手，支持上下拖动，完全不遮挡画面；
-  - **底部磨砂悬浮胶囊**：集成 **HarmonyOS 原生离线实时语音直输**（`@kit.CoreSpeechKit`，不弹键盘说完自动发送）、**快捷打字输入条**、**高速连发上下滚轮**、**退格/回车**、**鼠标右键** 与 **`PasteButton` 剪贴板直传**；
-  - **完整 3 模式全键盘**：输入 / 全键盘 / F1–F12 功能键，展开时画面自动上浮避让。
+  - **底部磨砂悬浮胶囊**：集成 **HarmonyOS 原生实时语音直输**（`@kit.CoreSpeechKit` 长语音识别，不弹键盘说完自动发送，录音时自动静音远端音频防回声）、**快捷打字输入条**、**高速连发上下滚轮**、**退格/回车**、**鼠标右键**、**远端粘贴快捷键（`⌘V` / `Ctrl+V`）** 与 **`PasteButton` 剪贴板直传**；
+  - **完整 3 模式全键盘**：输入 / 大字号全键盘 / F1–F12 功能键，展开时画面自动上浮避让。
+
+### 5. 多会话保活秒切与双向文件传输
+- **多会话后台保活**：Mac 屏幕共享、Windows RDP、SSH 可同时在线，点顶部「切换」面板 0 秒瞬切，互不踢下线。
+- **Mac 安全文件服务（免开 SSH）**：`tools/macdeck_fileserver.py` 提供 5 层安全加固（HTTPS TLS 1.2+ 证书固定 TOFU、32 位 Token + 防爆破限流、白名单目录沙箱、局域网 IP 限制、2GB 上传上限与 LaunchAgent 自启），配套访达右键快速操作一键推送到手机，支持大文件流式传输与批量保存。
+- **Windows RDP 共享盘与右键插件**：内置 FreeRDP `rdpdr` 驱动器映射（`\\tsclient\MacDeck`）及 [tools/win_send_to_macdeck/](tools/win_send_to_macdeck/) 资源管理器右键插件，免开 SSH 双向互传。
+- **原生 SFTP v3 与系统分享回传**：内置 C++ SFTP 客户端；同时注册为鸿蒙系统分享目标，图库/文件管理选中图片或文件可直接「分享 → MacDeck」流式回传电脑。
 
 ## 快速构建与运行
 
-1. **环境要求**：DevEco Studio（HarmonyOS NEXT SDK API 12+）与真机设备。
+1. **环境要求**：DevEco Studio（HarmonyOS NEXT SDK API 19+ / 5.1.1+）与真机设备。
 2. **签名与运行**：使用 DevEco Studio 打开本项目，在 `Project Structure -> Signing Configs` 配置自动签名后点击运行，或使用命令行构建：
    ```bash
    hvigorw assembleHap --no-daemon

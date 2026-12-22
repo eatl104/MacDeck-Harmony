@@ -10,193 +10,28 @@ import { SecureVault } from '../utils/SecureVault';
 import { VoiceInputController } from '../utils/VoiceInput';
 import { MacFileClient, MacInboxItem } from '../utils/MacFileClient';
 import { IncomingShareItem } from '../entryability/EntryAbility';
-
-interface QuickKey {
-  label: string;
-  keysym: number;
-  mod: number; // bit0=Cmd, bit1=Opt, bit2=Ctrl, bit3=Shift
-}
-
-interface HostProfile {
-  alias?: string;
-  host: string;
-  username: string;
-  useVirtualDisplay?: boolean;
-  codec?: 'hevc' | 'avc';
-  renderScale?: number;
-}
-
-interface SshHostProfile {
-  alias?: string;
-  host: string;
-  port: number;
-  username: string;
-  fingerprint?: string;
-}
-
-interface RdpHostProfile {
-  alias?: string;
-  host: string;
-  port: number;
-  username: string;
-  domain?: string;
-  fingerprint?: string;
-}
-
-interface SshQuickKey {
-  label: string;
-  seq: string;
-}
-
-const SSH_QUICK_KEYS: SshQuickKey[] = [
-  { label: 'Esc', seq: '\x1b' },
-  { label: 'Tab', seq: '\t' },
-  { label: '^C', seq: '\x03' },
-  { label: '^D', seq: '\x04' },
-  { label: '^Z', seq: '\x1a' },
-  { label: '^L', seq: '\x0c' },
-  { label: '↑', seq: '\x1b[A' },
-  { label: '↓', seq: '\x1b[B' },
-  { label: '←', seq: '\x1b[D' },
-  { label: '→', seq: '\x1b[C' },
-  { label: '|', seq: '|' },
-  { label: '/', seq: '/' },
-  { label: '~', seq: '~' },
-  { label: '-', seq: '-' },
-];
-
-interface DiscoveredMac {
-  name: string;
-  ip: string;
-}
-
-interface MacKeyDef {
-  label: string;
-  shiftLabel?: string;
-  keysym: number;
-  shiftKeysym?: number;
-  weight?: number;
-  repeatable?: boolean;
-}
-
-const ROW_NUMS: MacKeyDef[] = [
-  { label: 'Esc', keysym: 0xFF1B, weight: 1.2 },
-  { label: '1', shiftLabel: '!', keysym: 0x0031, shiftKeysym: 0x0021 },
-  { label: '2', shiftLabel: '@', keysym: 0x0032, shiftKeysym: 0x0040 },
-  { label: '3', shiftLabel: '#', keysym: 0x0033, shiftKeysym: 0x0023 },
-  { label: '4', shiftLabel: '$', keysym: 0x0034, shiftKeysym: 0x0024 },
-  { label: '5', shiftLabel: '%', keysym: 0x0035, shiftKeysym: 0x0025 },
-  { label: '6', shiftLabel: '^', keysym: 0x0036, shiftKeysym: 0x005E },
-  { label: '7', shiftLabel: '&', keysym: 0x0037, shiftKeysym: 0x0026 },
-  { label: '8', shiftLabel: '*', keysym: 0x0038, shiftKeysym: 0x002A },
-  { label: '9', shiftLabel: '(', keysym: 0x0039, shiftKeysym: 0x0028 },
-  { label: '0', shiftLabel: ')', keysym: 0x0030, shiftKeysym: 0x0029 },
-  { label: '-', shiftLabel: '_', keysym: 0x002D, shiftKeysym: 0x005F },
-  { label: '=', shiftLabel: '+', keysym: 0x003D, shiftKeysym: 0x002B },
-  { label: '⌫', keysym: 0xFF08, weight: 1.3, repeatable: true },
-];
-
-const ROW_QWERTY: MacKeyDef[] = [
-  { label: 'Tab', keysym: 0xFF09, weight: 1.2 },
-  { label: 'q', shiftLabel: 'Q', keysym: 0x0071, shiftKeysym: 0x0051 },
-  { label: 'w', shiftLabel: 'W', keysym: 0x0077, shiftKeysym: 0x0057 },
-  { label: 'e', shiftLabel: 'E', keysym: 0x0065, shiftKeysym: 0x0045 },
-  { label: 'r', shiftLabel: 'R', keysym: 0x0072, shiftKeysym: 0x0052 },
-  { label: 't', shiftLabel: 'T', keysym: 0x0074, shiftKeysym: 0x0054 },
-  { label: 'y', shiftLabel: 'Y', keysym: 0x0079, shiftKeysym: 0x0059 },
-  { label: 'u', shiftLabel: 'U', keysym: 0x0075, shiftKeysym: 0x0055 },
-  { label: 'i', shiftLabel: 'I', keysym: 0x0069, shiftKeysym: 0x0049 },
-  { label: 'o', shiftLabel: 'O', keysym: 0x006F, shiftKeysym: 0x004F },
-  { label: 'p', shiftLabel: 'P', keysym: 0x0070, shiftKeysym: 0x0050 },
-  { label: '[', shiftLabel: '{', keysym: 0x005B, shiftKeysym: 0x007B },
-  { label: ']', shiftLabel: '}', keysym: 0x005D, shiftKeysym: 0x007D },
-  { label: '\\', shiftLabel: '|', keysym: 0x005C, shiftKeysym: 0x007C },
-];
-
-const ROW_ASDF: MacKeyDef[] = [
-  { label: '`', shiftLabel: '~', keysym: 0x0060, shiftKeysym: 0x007E },
-  { label: 'a', shiftLabel: 'A', keysym: 0x0061, shiftKeysym: 0x0041 },
-  { label: 's', shiftLabel: 'S', keysym: 0x0073, shiftKeysym: 0x0053 },
-  { label: 'd', shiftLabel: 'D', keysym: 0x0064, shiftKeysym: 0x0044 },
-  { label: 'f', shiftLabel: 'F', keysym: 0x0066, shiftKeysym: 0x0046 },
-  { label: 'g', shiftLabel: 'G', keysym: 0x0067, shiftKeysym: 0x0047 },
-  { label: 'h', shiftLabel: 'H', keysym: 0x0068, shiftKeysym: 0x0048 },
-  { label: 'j', shiftLabel: 'J', keysym: 0x006A, shiftKeysym: 0x004A },
-  { label: 'k', shiftLabel: 'K', keysym: 0x006B, shiftKeysym: 0x004B },
-  { label: 'l', shiftLabel: 'L', keysym: 0x006C, shiftKeysym: 0x004C },
-  { label: ';', shiftLabel: ':', keysym: 0x003B, shiftKeysym: 0x003A },
-  { label: '\'', shiftLabel: '"', keysym: 0x0027, shiftKeysym: 0x0022 },
-  { label: '↵', keysym: 0xFF0D, weight: 1.6 },
-];
-
-const ROW_ZXCV: MacKeyDef[] = [
-  { label: 'z', shiftLabel: 'Z', keysym: 0x007A, shiftKeysym: 0x005A },
-  { label: 'x', shiftLabel: 'X', keysym: 0x0078, shiftKeysym: 0x0058 },
-  { label: 'c', shiftLabel: 'C', keysym: 0x0063, shiftKeysym: 0x0043 },
-  { label: 'v', shiftLabel: 'V', keysym: 0x0076, shiftKeysym: 0x0056 },
-  { label: 'b', shiftLabel: 'B', keysym: 0x0062, shiftKeysym: 0x0042 },
-  { label: 'n', shiftLabel: 'N', keysym: 0x006E, shiftKeysym: 0x004E },
-  { label: 'm', shiftLabel: 'M', keysym: 0x006D, shiftKeysym: 0x004D },
-  { label: ',', shiftLabel: '<', keysym: 0x002C, shiftKeysym: 0x003C },
-  { label: '.', shiftLabel: '>', keysym: 0x002E, shiftKeysym: 0x003E },
-  { label: '/', shiftLabel: '?', keysym: 0x002F, shiftKeysym: 0x003F },
-];
-
-const FN_KEYS_1: QuickKey[] = [
-  { label: 'F1', keysym: 0xFFBE, mod: 0 },
-  { label: 'F2', keysym: 0xFFBF, mod: 0 },
-  { label: 'F3', keysym: 0xFFC0, mod: 0 },
-  { label: 'F4', keysym: 0xFFC1, mod: 0 },
-  { label: 'F5', keysym: 0xFFC2, mod: 0 },
-  { label: 'F6', keysym: 0xFFC3, mod: 0 },
-];
-
-const FN_KEYS_2: QuickKey[] = [
-  { label: 'F7', keysym: 0xFFC4, mod: 0 },
-  { label: 'F8', keysym: 0xFFC5, mod: 0 },
-  { label: 'F9', keysym: 0xFFC6, mod: 0 },
-  { label: 'F10', keysym: 0xFFC7, mod: 0 },
-  { label: 'F11', keysym: 0xFFC8, mod: 0 },
-  { label: 'F12', keysym: 0xFFC9, mod: 0 },
-];
-
-const SYSTEM_COMBOS: QuickKey[] = [
-  { label: '⌃C 中断', keysym: 0x0063, mod: 4 },
-  { label: '⌘Space 聚焦', keysym: 0x0020, mod: 1 },
-  { label: '⌃↑ 调度', keysym: 0xFF52, mod: 4 },
-  { label: '⌘` 切窗', keysym: 0x0060, mod: 1 },
-  { label: '⌘⇧4 截图', keysym: 0x0034, mod: 9 },
-  { label: '⌃⌘F 全屏', keysym: 0x0066, mod: 5 },
-  { label: '⌃⌘Q 锁屏', keysym: 0x0071, mod: 5 },
-  { label: '⌥⌘Esc 强退', keysym: 0xFF1B, mod: 3 },
-];
-
-const QUICK_KEYS: QuickKey[] = [
-  { label: 'Space', keysym: 0x0020, mod: 0 },
-  { label: 'Esc', keysym: 0xFF1B, mod: 0 },
-  { label: 'Tab', keysym: 0xFF09, mod: 0 },
-  { label: '⌫', keysym: 0xFF08, mod: 0 },
-  { label: '↵', keysym: 0xFF0D, mod: 0 },
-  { label: '⌘Tab', keysym: 0xFF09, mod: 1 },
-  { label: '⌘W', keysym: 0x0077, mod: 1 },
-  { label: '⌘T', keysym: 0x0074, mod: 1 },
-  { label: '⌘R', keysym: 0x0072, mod: 1 },
-  { label: '⌘L', keysym: 0x006C, mod: 1 },
-  { label: '⌘C', keysym: 0x0063, mod: 1 },
-  { label: '⌘V', keysym: 0x0076, mod: 1 },
-  { label: '⌘X', keysym: 0x0078, mod: 1 },
-  { label: '⌘Z', keysym: 0x007A, mod: 1 },
-  { label: '⌘⇧Z', keysym: 0x007A, mod: 9 },
-  { label: '⌘A', keysym: 0x0061, mod: 1 },
-  { label: '⌘Space', keysym: 0x0020, mod: 1 },
-  { label: '⌘Q', keysym: 0x0071, mod: 1 },
-  { label: '⌃↑', keysym: 0xFF52, mod: 4 },
-  { label: '←', keysym: 0xFF51, mod: 0 },
-  { label: '↑', keysym: 0xFF52, mod: 0 },
-  { label: '↓', keysym: 0xFF54, mod: 0 },
-  { label: '→', keysym: 0xFF53, mod: 0 },
-  { label: 'Del', keysym: 0xFFFF, mod: 0 },
-];
+import {
+  DiscoveredMac,
+  FN_KEYS_1,
+  FN_KEYS_2,
+  HostProfile,
+  MacKeyDef,
+  QUICK_KEYS,
+  QuickKey,
+  ROW_ASDF,
+  ROW_NUMS,
+  ROW_QWERTY,
+  ROW_ZXCV,
+  RdpHostProfile,
+  SSH_QUICK_KEYS,
+  SYSTEM_COMBOS,
+  SshHostProfile,
+  SshQuickKey,
+  formatBytes
+} from '../model/RemoteTypes';
+import { SshTerminalView } from '../components/SshTerminalView';
+import { SessionSwitcherSheet } from '../components/SessionSwitcherSheet';
+import { FileTransferSheet } from '../components/FileTransferSheet';
 
 const PREF_NAME = 'macshare_prefs';
 const MOVE_THROTTLE_MS = 16; // ~60Hz pointer move cap
@@ -409,6 +244,10 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    const ctx = this.getAbilityContext();
+    if (ctx && ctx.filesDir) {
+      MacFileClient.setCaDir(ctx.filesDir);
+    }
     this.loadPreferences();
     this.registerImeHeightListener();
     this.processPendingIncomingShares();
@@ -2437,14 +2276,14 @@ struct Index {
           const idx = decoded.lastIndexOf('/');
           fname = (idx >= 0 && idx + 1 < decoded.length) ? decoded.substring(idx + 1) : `share_${Date.now()}_${i}`;
         }
-        this.shareUploadStatus = `正在回传到 Mac (${i + 1}/${items.length}): ${fname}`;
+        this.shareUploadStatus = `正在流式回传 (${i + 1}/${items.length}): ${fname}`;
         try {
-          const src = fileIo.openSync(it.uri, fileIo.OpenMode.READ_ONLY);
-          const st = fileIo.statSync(src.fd);
-          const buf = new ArrayBuffer(st.size);
-          if (st.size > 0) fileIo.readSync(src.fd, buf);
-          fileIo.closeSync(src);
-          const res = await MacFileClient.uploadBytes(targetHost, macTok, fname, buf);
+          const res = await MacFileClient.uploadFromUri(targetHost, macTok, fname, it.uri, (sent: number, tot: number) => {
+            if (tot > 0) {
+              const pct = Math.min(100, Math.round(sent * 100 / tot));
+              this.shareUploadStatus = `正在流式回传 (${i + 1}/${items.length}): ${fname} (${pct}%)`;
+            }
+          });
           if (res.ok) okCount++;
         } catch (_e) {}
       }
@@ -2631,18 +2470,10 @@ struct Index {
       const fname = (slashIdx >= 0 && slashIdx + 1 < decoded.length)
         ? decoded.substring(slashIdx + 1)
         : `upload_${Date.now()}`;
-      const src = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      const st = fileIo.statSync(src.fd);
-      const buf = new ArrayBuffer(st.size);
-      if (st.size > 0) {
-        fileIo.readSync(src.fd, buf);
-      }
-      fileIo.closeSync(src);
-
       this.macFsBusy = true;
-      this.showToast(`正在加密上传: ${fname}...`, 2000);
+      this.showToast(`正在流式加密上传: ${fname}...`, 2000);
       const rel = this.macFsPath ? `${this.macFsPath}/${fname}` : fname;
-      const res = await MacFileClient.uploadBytes(h, tok, rel, buf);
+      const res = await MacFileClient.uploadFromUri(h, tok, rel, uri);
       this.macFsBusy = false;
       if (res.ok) {
         this.showToast(`上传完成: ${fname}`);
@@ -4726,167 +4557,6 @@ struct Index {
     .height('100%')
   }
 
-  // 全屏交互式 SSH 终端页面
-  @Builder
-  SshTerminalOverlay() {
-    Column() {
-      // 顶部状态与工具栏
-      Row({ space: 6 }) {
-        Column()
-          .width(8)
-          .height(8)
-          .borderRadius(4)
-          .backgroundColor(this.sshConnected ? '#10B981' : '#F59E0B')
-
-        Column({ space: 1 }) {
-          Text(this.sshTitle)
-            .fontSize(13)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#F3F4F6')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.sshStateText)
-            .fontSize(10)
-            .fontColor(this.sshConnected ? '#34D399' : '#FBBF24')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Button('A-')
-          .fontSize(11).height(28).padding({ left: 7, right: 7 })
-          .backgroundColor('#30363D').fontColor('#E5E7EB')
-          .onClick(() => {
-            if (this.sshFontSize > 10) {
-              this.sshFontSize -= 1;
-              this.savePreferences();
-              macshare.sshResize(this.calcSshCols(), this.calcSshRows());
-            }
-          })
-
-        Button('A+')
-          .fontSize(11).height(28).padding({ left: 7, right: 7 })
-          .backgroundColor('#30363D').fontColor('#E5E7EB')
-          .onClick(() => {
-            if (this.sshFontSize < 22) {
-              this.sshFontSize += 1;
-              this.savePreferences();
-              macshare.sshResize(this.calcSshCols(), this.calcSshRows());
-            }
-          })
-
-        Button('清屏')
-          .fontSize(11).height(28).padding({ left: 8, right: 8 })
-          .backgroundColor('#30363D').fontColor('#E5E7EB')
-          .onClick(() => { this.sshOutput = ''; })
-
-        Button('复制')
-          .fontSize(11).height(28).padding({ left: 8, right: 8 })
-          .backgroundColor('#30363D').fontColor('#E5E7EB')
-          .onClick(() => this.copySshOutput())
-
-        Button('文件')
-          .fontSize(11).height(28).padding({ left: 8, right: 8 })
-          .backgroundColor('#0F766E').fontColor('#FFFFFF')
-          .onClick(() => this.openFileModal())
-
-        Button(this.aliveSessionCount() > 1 ? `切换(${this.aliveSessionCount()})` : '切换')
-          .fontSize(11).height(28).padding({ left: 8, right: 8 })
-          .backgroundColor(this.aliveSessionCount() > 1 ? '#0284C7' : '#30363D').fontColor('#FFFFFF')
-          .onClick(() => this.openSwitcher())
-
-        Button('断开')
-          .fontSize(11).height(28).padding({ left: 8, right: 8 })
-          .backgroundColor('#DC2626').fontColor('#FFFFFF')
-          .onClick(() => this.doSshDisconnect())
-      }
-      .width('100%')
-      .padding({ left: 12, right: 12, top: 40, bottom: 10 })
-      .backgroundColor('#161B22')
-
-      // 终端输出滚动区
-      Scroll(this.sshScroller) {
-        Text(this.sshOutput)
-          .width('100%')
-          .fontSize(this.sshFontSize)
-          .lineHeight(this.sshFontSize * 1.45)
-          .fontFamily('monospace')
-          .fontColor('#E6EDF3')
-          .copyOption(CopyOptions.LocalDevice)
-          .padding({ left: 12, right: 12, top: 10, bottom: 16 })
-      }
-      .width('100%')
-      .layoutWeight(1)
-      .align(Alignment.TopStart)
-      .backgroundColor('#0D1117')
-      .scrollBar(BarState.Auto)
-
-      // 底部快捷控制键 + 命令行输入栏（自动避让系统输入法）
-      Column({ space: 6 }) {
-        Scroll() {
-          Row({ space: 6 }) {
-            ForEach(SSH_QUICK_KEYS, (k: SshQuickKey) => {
-              Button(k.label)
-                .fontSize(12)
-                .height(30)
-                .padding({ left: 10, right: 10 })
-                .borderRadius(8)
-                .fontColor('#E6EDF3')
-                .backgroundColor('#21262D')
-                .onClick(() => this.sendSshSeq(k.seq))
-            }, (k: SshQuickKey) => k.label)
-          }
-        }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
-
-        Row({ space: 6 }) {
-          TextInput({ placeholder: '输入命令后回车发送...', text: this.sshInput })
-            .height(38)
-            .fontSize(14)
-            .fontFamily('monospace')
-            .borderRadius(10)
-            .backgroundColor('#0D1117')
-            .fontColor('#FFFFFF')
-            .placeholderColor('#6E7681')
-            .layoutWeight(1)
-            .onChange((v: string) => { this.sshInput = v; })
-            .onSubmit(() => this.sendSshCommandLine())
-
-          Button('回车')
-            .fontSize(12)
-            .height(38)
-            .padding({ left: 12, right: 12 })
-            .borderRadius(10)
-            .fontColor('#FFFFFF')
-            .backgroundColor('#0A59F7')
-            .onClick(() => this.sendSshCommandLine())
-
-          PasteButton({ text: PasteDescription.PASTE })
-            .height(38)
-            .fontSize(11)
-            .backgroundColor('#238636')
-            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-              if (result === PasteButtonOnClickResult.SUCCESS) {
-                this.pasteToSsh();
-              } else {
-                this.showToast('未获剪贴板权限');
-              }
-            })
-        }
-        .width('100%')
-      }
-      .width('100%')
-      .padding({ left: 10, right: 10, top: 8, bottom: 12 + this.imeHeightVp })
-      .backgroundColor('#161B22')
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#0D1117')
-  }
-
   // 会话中弹出的设置弹窗
   @Builder
   SessionSettingsModal() {
@@ -4928,948 +4598,6 @@ struct Index {
       .borderRadius(24)
       .backgroundColor('#F3F5F8')
       .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
-    }
-    .width('100%')
-    .height('100%')
-  }
-
-  @Builder
-  buildFileTransferModal() {
-    Stack({ alignContent: Alignment.Center }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#73000000')
-        .onClick(() => this.closeFileModal())
-
-      Column({ space: 10 }) {
-        // Header
-        Row({ space: 8 }) {
-          Column({ space: 2 }) {
-            Text(this.rdpShareMode ? 'Windows 共享盘' : (this.macFsMode ? 'Mac 安全文件传输' : '文件传输 (SFTP)'))
-              .fontSize(15)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#F9FAFB')
-            Text(this.sftpHostLabel)
-              .fontSize(11)
-              .fontColor('#9CA3AF')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          if (this.rdpShareMode) {
-            Button('放入共享盘')
-              .fontSize(12)
-              .height(30)
-              .padding({ left: 12, right: 12 })
-              .borderRadius(15)
-              .backgroundColor('#2563EB')
-              .fontColor('#FFFFFF')
-              .onClick(() => { this.pickAndAddToRdpShare(); })
-
-            Button('刷新')
-              .fontSize(11)
-              .height(30)
-              .padding({ left: 9, right: 9 })
-              .borderRadius(15)
-              .backgroundColor('#374151')
-              .fontColor('#E5E7EB')
-              .onClick(() => this.refreshRdpShareList())
-          } else if (this.macFsMode) {
-            Button('上传')
-              .fontSize(12)
-              .height(30)
-              .padding({ left: 12, right: 12 })
-              .borderRadius(15)
-              .backgroundColor('#2563EB')
-              .fontColor('#FFFFFF')
-              .enabled(this.macFsOnline && !this.macFsNeedToken && !this.macFsBusy)
-              .onClick(() => { this.pickAndUploadMacFs(); })
-
-            Button('刷新')
-              .fontSize(11)
-              .height(30)
-              .padding({ left: 9, right: 9 })
-              .borderRadius(15)
-              .backgroundColor('#374151')
-              .fontColor('#E5E7EB')
-              .enabled(!this.macFsBusy)
-              .onClick(() => {
-                if (this.macFsToken) {
-                  this.loadMacFsDir(this.macFsPath);
-                } else {
-                  MacFileClient.ping(this.host.trim()).then((ok: boolean) => { this.macFsOnline = ok; });
-                }
-              })
-          } else {
-            Button('上传')
-              .fontSize(12)
-              .height(30)
-              .padding({ left: 12, right: 12 })
-              .borderRadius(15)
-              .backgroundColor('#2563EB')
-              .fontColor('#FFFFFF')
-              .enabled(this.sftpConnected && !this.sftpBusy)
-              .onClick(() => { this.pickAndUploadFile(); })
-
-            Button('刷新')
-              .fontSize(11)
-              .height(30)
-              .padding({ left: 9, right: 9 })
-              .borderRadius(15)
-              .backgroundColor('#374151')
-              .fontColor('#E5E7EB')
-              .enabled(this.sftpConnected && !this.sftpBusy)
-              .onClick(() => {
-                if (this.sftpPath) macshare.sftpListDir(this.sftpPath);
-              })
-          }
-
-          Stack() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(14)
-              .fontColor(['#9CA3AF'])
-          }
-          .width(30)
-          .height(30)
-          .borderRadius(15)
-          .backgroundColor('#1FFFFFFF')
-          .onClick(() => this.closeFileModal())
-        }
-        .width('100%')
-
-        if (this.rdpShareMode) {
-          Text('免开 SSH：在 Windows「此电脑」中打开 MacDeck 共享盘（\\\\tsclient\\MacDeck），拖入文件后点「刷新」即可保存到手机；手机「放入共享盘」的文件也会实时出现在 Windows 中。')
-            .fontSize(11)
-            .fontColor('#93C5FD')
-            .width('100%')
-            .padding(10)
-            .borderRadius(10)
-            .backgroundColor('#1E2563EB')
-
-          if (this.rdpShareEntries.length === 0) {
-            Column({ space: 6 }) {
-              Text('共享盘暂无文件')
-                .fontSize(13)
-                .fontColor('#9CA3AF')
-              Text('点右上角「放入共享盘」传给 Windows，或在 Windows 中拖入文件后点「刷新」')
-                .fontSize(11)
-                .fontColor('#6B7280')
-                .textAlign(TextAlign.Center)
-            }
-            .width('100%')
-            .layoutWeight(1)
-            .justifyContent(FlexAlign.Center)
-          } else {
-            List({ space: 6 }) {
-              ForEach(this.rdpShareEntries, (entry: SftpEntry) => {
-                ListItem() {
-                  Row({ space: 10 }) {
-                    Stack() {
-                      SymbolGlyph(entry.isDir ? $r('sys.symbol.folder_fill') : $r('sys.symbol.doc_text'))
-                        .fontSize(18)
-                        .fontColor([entry.isDir ? '#60A5FA' : '#9CA3AF'])
-                    }
-                    .width(34)
-                    .height(34)
-                    .borderRadius(10)
-                    .backgroundColor(entry.isDir ? '#243B82F6' : '#18FFFFFF')
-
-                    Column({ space: 2 }) {
-                      Text(entry.name)
-                        .fontSize(13)
-                        .fontColor('#F9FAFB')
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(entry.isDir ? '文件夹' : this.formatBytes(entry.size))
-                        .fontSize(11)
-                        .fontColor('#9CA3AF')
-                    }
-                    .alignItems(HorizontalAlign.Start)
-                    .layoutWeight(1)
-
-                    if (!entry.isDir) {
-                      Button('保存')
-                        .fontSize(11)
-                        .height(26)
-                        .padding({ left: 10, right: 10 })
-                        .borderRadius(13)
-                        .backgroundColor('#059669')
-                        .fontColor('#FFFFFF')
-                        .onClick(() => { this.saveFromRdpShare(entry); })
-                    }
-
-                    Stack() {
-                      SymbolGlyph($r('sys.symbol.trash'))
-                        .fontSize(14)
-                        .fontColor(['#9CA3AF'])
-                    }
-                    .width(28)
-                    .height(28)
-                    .borderRadius(14)
-                    .backgroundColor('#14FFFFFF')
-                    .onClick(() => this.deleteFromRdpShare(entry))
-                  }
-                  .width('100%')
-                  .padding({ left: 10, right: 8, top: 8, bottom: 8 })
-                  .borderRadius(12)
-                  .backgroundColor('#14FFFFFF')
-                }
-              }, (entry: SftpEntry) => `rdp_sh_${entry.name}_${entry.size}_${entry.mtime}`)
-            }
-            .width('100%')
-            .layoutWeight(1)
-            .scrollBar(BarState.Auto)
-          }
-        } else if (this.macFsMode) {
-          // Mac 0x1F clipboard image card (always available even without background file service)
-          Column({ space: 8 }) {
-            Row({ space: 6 }) {
-              Text('Mac 剪贴板传图')
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#93C5FD')
-              Text('免开任何服务 · 走屏幕共享通道')
-                .fontSize(10)
-                .fontColor('#9CA3AF')
-            }
-            .width('100%')
-
-            Row({ space: 8 }) {
-              Button('发图片到 Mac')
-                .fontSize(12).height(32).borderRadius(16)
-                .backgroundColor('#2563EB').fontColor('#FFFFFF').layoutWeight(1)
-                .onClick(() => { this.pickAndSendMacClipImage(); })
-
-              Button(this.macClipImgSize > 0
-                ? `存 Mac 图 (${this.formatBytes(this.macClipImgSize)})`
-                : '存 Mac 剪贴板图')
-                .fontSize(12).height(32).borderRadius(16)
-                .backgroundColor(this.macClipImgSize > 0 ? '#059669' : '#374151')
-                .fontColor('#FFFFFF').layoutWeight(1)
-                .onClick(() => { this.saveMacClipImage(); })
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .padding(10)
-          .borderRadius(12)
-          .backgroundColor('#1E2563EB')
-          .border({ width: 0.6, color: '#3360A5FA' })
-
-          if (!this.macFsOnline) {
-            Column({ space: 8 }) {
-              Text('未检测到 Mac 安全文件服务 (HTTPS:15910)')
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FCD34D')
-                .width('100%')
-              Text('在 Mac 终端执行一次即可后台自启（免开 SSH）：\npython3 tools/macdeck_fileserver.py --install-launchagent --install-finder-action')
-                .fontSize(11)
-                .fontColor('#9CA3AF')
-                .width('100%')
-              Row({ space: 8 }) {
-                Button('重新检测')
-                  .fontSize(12).height(32).borderRadius(16)
-                  .backgroundColor('#2563EB').fontColor('#FFFFFF').layoutWeight(1)
-                  .onClick(() => {
-                    MacFileClient.ping(this.host.trim()).then((ok: boolean) => {
-                      this.macFsOnline = ok;
-                      if (ok && this.macFsToken) this.loadMacFsDir(this.macFsPath);
-                    });
-                  })
-                Button('改用 SFTP')
-                  .fontSize(12).height(32).borderRadius(16)
-                  .backgroundColor('#374151').fontColor('#E5E7EB').layoutWeight(1)
-                  .onClick(() => this.openMacSftpFallback())
-              }
-              .width('100%')
-            }
-            .width('100%')
-            .padding(12)
-            .borderRadius(12)
-            .backgroundColor('#18FFFFFF')
-          } else if (this.macFsNeedToken) {
-            Column({ space: 8 }) {
-              Text('首次配对：请输入 Mac 端生成的访问口令 (Token)')
-                .fontSize(12)
-                .fontColor('#E5E7EB')
-                .width('100%')
-              if (this.macFsError) {
-                Text(this.macFsError).fontSize(11).fontColor('#FCA5A5').width('100%')
-              }
-              Row({ space: 6 }) {
-                TextInput({ placeholder: '粘贴 32 位 Token', text: this.macFsToken })
-                  .height(36).fontSize(13).fontColor('#FFFFFF').placeholderColor('#9CA3AF')
-                  .backgroundColor('#26FFFFFF').borderRadius(10).layoutWeight(1)
-                  .onChange((v: string) => { this.macFsToken = v; })
-                  .onSubmit(() => { this.loadMacFsDir(''); })
-                Button('连接')
-                  .fontSize(12).height(36).padding({ left: 14, right: 14 }).borderRadius(10)
-                  .backgroundColor('#10B981').fontColor('#FFFFFF')
-                  .onClick(() => { this.loadMacFsDir(''); })
-              }
-              .width('100%')
-            }
-            .width('100%')
-            .padding(12)
-            .borderRadius(12)
-            .backgroundColor('#18FFFFFF')
-          } else {
-            Row({ space: 6 }) {
-              Button('上级')
-                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                .backgroundColor('#374151').fontColor('#E5E7EB')
-                .enabled(!this.macFsBusy && this.macFsPath.length > 0)
-                .onClick(() => {
-                  const idx = this.macFsPath.lastIndexOf('/');
-                  this.loadMacFsDir(idx > 0 ? this.macFsPath.substring(0, idx) : '');
-                })
-              Button('根目录')
-                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                .backgroundColor('#374151').fontColor('#E5E7EB')
-                .enabled(!this.macFsBusy)
-                .onClick(() => { this.loadMacFsDir(''); })
-              Button('收件箱')
-                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                .backgroundColor('#0F766E').fontColor('#FFFFFF')
-                .enabled(!this.macFsBusy)
-                .onClick(() => { this.loadMacFsDir('_inbox'); })
-              Button('+ 文件夹')
-                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                .backgroundColor(this.showNewFolderInput ? '#2563EB' : '#374151').fontColor('#FFFFFF')
-                .enabled(!this.macFsBusy)
-                .onClick(() => { this.showNewFolderInput = !this.showNewFolderInput; })
-            }
-            .width('100%')
-
-            Text(`~/MacDeckShare${this.macFsPath ? '/' + this.macFsPath : ''}`)
-              .fontSize(11).fontColor('#93C5FD').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%').padding({ left: 10, right: 10, top: 5, bottom: 5 }).borderRadius(8)
-              .backgroundColor('#14FFFFFF')
-
-            if (this.showNewFolderInput) {
-              Row({ space: 6 }) {
-                TextInput({ placeholder: '输入新文件夹名称', text: this.newFolderName })
-                  .height(34).fontSize(13).fontColor('#FFFFFF').placeholderColor('#9CA3AF')
-                  .backgroundColor('#26FFFFFF').borderRadius(10).layoutWeight(1)
-                  .onChange((v: string) => { this.newFolderName = v; })
-                  .onSubmit(() => { this.createMacFsFolder(); })
-                Button('创建')
-                  .fontSize(12).height(34).padding({ left: 12, right: 12 }).borderRadius(10)
-                  .backgroundColor('#10B981').fontColor('#FFFFFF')
-                  .onClick(() => { this.createMacFsFolder(); })
-              }
-              .width('100%')
-            }
-
-            if (this.macFsError) {
-              Text(this.macFsError).fontSize(12).fontColor('#FCA5A5').width('100%')
-            }
-
-            List({ space: 6 }) {
-              ForEach(this.macFsEntries, (entry: SftpEntry) => {
-                ListItem() {
-                  Row({ space: 10 }) {
-                    Stack() {
-                      SymbolGlyph(entry.isDir ? $r('sys.symbol.folder_fill') : $r('sys.symbol.doc_text'))
-                        .fontSize(18)
-                        .fontColor([entry.isDir ? '#60A5FA' : '#9CA3AF'])
-                    }
-                    .width(34).height(34).borderRadius(10)
-                    .backgroundColor(entry.isDir ? '#243B82F6' : '#18FFFFFF')
-
-                    Column({ space: 2 }) {
-                      Text(entry.name)
-                        .fontSize(13).fontColor('#F9FAFB').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(entry.isDir ? '文件夹' : this.formatBytes(entry.size))
-                        .fontSize(11).fontColor('#9CA3AF')
-                    }
-                    .alignItems(HorizontalAlign.Start).layoutWeight(1)
-
-                    if (!entry.isDir) {
-                      Button('下载')
-                        .fontSize(11).height(26).padding({ left: 10, right: 10 }).borderRadius(13)
-                        .backgroundColor('#059669').fontColor('#FFFFFF')
-                        .enabled(!this.macFsBusy)
-                        .onClick(() => { this.pickAndDownloadMacFs(entry); })
-                    }
-
-                    Stack() {
-                      SymbolGlyph($r('sys.symbol.trash')).fontSize(14).fontColor(['#9CA3AF'])
-                    }
-                    .width(28).height(28).borderRadius(14).backgroundColor('#14FFFFFF')
-                    .onClick(() => { this.deleteMacFsEntry(entry); })
-                  }
-                  .width('100%').padding({ left: 10, right: 8, top: 8, bottom: 8 }).borderRadius(12)
-                  .backgroundColor('#14FFFFFF')
-                  .onClick(() => {
-                    if (entry.isDir && !this.macFsBusy) {
-                      const next = this.macFsPath ? `${this.macFsPath}/${entry.name}` : entry.name;
-                      this.loadMacFsDir(next);
-                    }
-                  })
-                }
-              }, (entry: SftpEntry) => `mfs_${this.macFsPath}/${entry.name}_${entry.size}_${entry.mtime}`)
-            }
-            .width('100%')
-            .layoutWeight(1)
-            .scrollBar(BarState.Auto)
-          }
-        } else {
-
-        // Mac 0x1F clipboard image card (zero-config, no Remote Login needed)
-        if (this.connected && !this.sshActive && this.activeSessionKind === 'mac') {
-          Column({ space: 8 }) {
-            Row({ space: 6 }) {
-              Text('Mac 剪贴板传图')
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#93C5FD')
-              Text('免开远程登录 · 走屏幕共享通道')
-                .fontSize(10)
-                .fontColor('#9CA3AF')
-            }
-            .width('100%')
-
-            Row({ space: 8 }) {
-              Button('发图片到 Mac')
-                .fontSize(12)
-                .height(32)
-                .borderRadius(16)
-                .backgroundColor('#2563EB')
-                .fontColor('#FFFFFF')
-                .layoutWeight(1)
-                .onClick(() => { this.pickAndSendMacClipImage(); })
-
-              Button(this.macClipImgSize > 0
-                ? `存 Mac 图 (${this.formatBytes(this.macClipImgSize)})`
-                : '存 Mac 剪贴板图')
-                .fontSize(12)
-                .height(32)
-                .borderRadius(16)
-                .backgroundColor(this.macClipImgSize > 0 ? '#059669' : '#374151')
-                .fontColor('#FFFFFF')
-                .layoutWeight(1)
-                .onClick(() => { this.saveMacClipImage(); })
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .padding(10)
-          .borderRadius(12)
-          .backgroundColor('#1E2563EB')
-          .border({ width: 0.6, color: '#3360A5FA' })
-        }
-
-        // Quick navigation bar
-        Scroll() {
-          Row({ space: 6 }) {
-            Button('上级')
-              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-              .backgroundColor('#374151').fontColor('#E5E7EB')
-              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpPath !== '/')
-              .onClick(() => macshare.sftpListDir(this.parentRemotePath(this.sftpPath)))
-
-            Button('主目录')
-              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-              .backgroundColor('#374151').fontColor('#E5E7EB')
-              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpHomePath.length > 0)
-              .onClick(() => macshare.sftpListDir(this.sftpHomePath))
-
-            Button('桌面')
-              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-              .backgroundColor('#374151').fontColor('#E5E7EB')
-              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpHomePath.length > 0)
-              .onClick(() => macshare.sftpListDir(this.joinRemotePath(this.sftpHomePath, 'Desktop')))
-
-            Button('下载')
-              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-              .backgroundColor('#374151').fontColor('#E5E7EB')
-              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpHomePath.length > 0)
-              .onClick(() => macshare.sftpListDir(this.joinRemotePath(this.sftpHomePath, 'Downloads')))
-
-            Button('文稿')
-              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-              .backgroundColor('#374151').fontColor('#E5E7EB')
-              .enabled(this.sftpConnected && !this.sftpBusy && this.sftpHomePath.length > 0)
-              .onClick(() => macshare.sftpListDir(this.joinRemotePath(this.sftpHomePath, 'Documents')))
-
-            Button('+ 文件夹')
-              .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-              .backgroundColor(this.showNewFolderInput ? '#2563EB' : '#374151').fontColor('#FFFFFF')
-              .enabled(this.sftpConnected && !this.sftpBusy)
-              .onClick(() => { this.showNewFolderInput = !this.showNewFolderInput; })
-          }
-        }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
-
-        // Current path pill
-        if (this.sftpPath) {
-          Text(this.sftpPath)
-            .fontSize(11)
-            .fontColor('#93C5FD')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-            .borderRadius(8)
-            .backgroundColor('#14FFFFFF')
-        }
-
-        // Inline new folder row
-        if (this.showNewFolderInput) {
-          Row({ space: 6 }) {
-            TextInput({ placeholder: '输入新文件夹名称', text: this.newFolderName })
-              .height(34)
-              .fontSize(13)
-              .fontColor('#FFFFFF')
-              .placeholderColor('#9CA3AF')
-              .backgroundColor('#26FFFFFF')
-              .borderRadius(10)
-              .layoutWeight(1)
-              .onChange((v: string) => { this.newFolderName = v; })
-              .onSubmit(() => this.createRemoteFolder())
-
-            Button('创建')
-              .fontSize(12)
-              .height(34)
-              .padding({ left: 12, right: 12 })
-              .borderRadius(10)
-              .backgroundColor('#10B981')
-              .fontColor('#FFFFFF')
-              .onClick(() => this.createRemoteFolder())
-          }
-          .width('100%')
-        }
-
-        // Live transfer progress card
-        if (this.sftpTransferOp) {
-          Column({ space: 6 }) {
-            Row({ space: 8 }) {
-              Text(`${this.sftpTransferOp === 'upload' ? '正在上传' : '正在下载'}: ${this.sftpTransferName}`)
-                .fontSize(12)
-                .fontColor('#F9FAFB')
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-
-              Text(this.sftpTotal > 0
-                ? `${this.formatBytes(this.sftpTransferred)} / ${this.formatBytes(this.sftpTotal)}`
-                : this.formatBytes(this.sftpTransferred))
-                .fontSize(11)
-                .fontColor('#93C5FD')
-
-              Button('取消')
-                .fontSize(11)
-                .height(24)
-                .padding({ left: 8, right: 8 })
-                .borderRadius(12)
-                .backgroundColor('#DC2626')
-                .fontColor('#FFFFFF')
-                .onClick(() => macshare.sftpCancel())
-            }
-            .width('100%')
-
-            Progress({
-              value: this.sftpTotal > 0 ? Math.min(100, Math.round(this.sftpTransferred * 100 / this.sftpTotal)) : 0,
-              total: 100,
-              type: ProgressType.Linear
-            })
-              .width('100%')
-              .color('#3B82F6')
-              .backgroundColor('#33FFFFFF')
-          }
-          .width('100%')
-          .padding(10)
-          .borderRadius(12)
-          .backgroundColor('#242563EB')
-        }
-
-        // Error banner
-        if (this.sftpErrorText) {
-          Column({ space: 4 }) {
-            Text(this.sftpErrorText)
-              .fontSize(12)
-              .fontColor('#FCA5A5')
-              .width('100%')
-            if (!this.sftpConnected) {
-              Text('提示：Mac 请在「系统设置 → 通用 → 共享」开启「远程登录」；Windows 请启用 OpenSSH Server。')
-                .fontSize(11)
-                .fontColor('#9CA3AF')
-                .width('100%')
-            }
-          }
-          .width('100%')
-          .padding(10)
-          .borderRadius(10)
-          .backgroundColor('#26EF4444')
-        }
-
-        // Directory listing
-        if (!this.sftpConnected && !this.sftpErrorText) {
-          Column({ space: 8 }) {
-            LoadingProgress().width(32).height(32).color('#60A5FA')
-            Text(this.sftpStateText || '正在连接 SFTP...')
-              .fontSize(12)
-              .fontColor('#9CA3AF')
-          }
-          .width('100%')
-          .height(200)
-          .justifyContent(FlexAlign.Center)
-        } else {
-          List({ space: 6 }) {
-            ForEach(this.sftpEntries, (entry: SftpEntry) => {
-              ListItem() {
-                Row({ space: 10 }) {
-                  Stack() {
-                    SymbolGlyph(entry.isDir ? $r('sys.symbol.folder_fill') : $r('sys.symbol.doc_text'))
-                      .fontSize(18)
-                      .fontColor([entry.isDir ? '#60A5FA' : '#9CA3AF'])
-                  }
-                  .width(34)
-                  .height(34)
-                  .borderRadius(10)
-                  .backgroundColor(entry.isDir ? '#243B82F6' : '#18FFFFFF')
-
-                  Column({ space: 2 }) {
-                    Text(entry.name)
-                      .fontSize(13)
-                      .fontColor('#F9FAFB')
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(entry.isDir ? '文件夹' : this.formatBytes(entry.size))
-                      .fontSize(11)
-                      .fontColor('#9CA3AF')
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-
-                  if (!entry.isDir) {
-                    Button('下载')
-                      .fontSize(11)
-                      .height(26)
-                      .padding({ left: 10, right: 10 })
-                      .borderRadius(13)
-                      .backgroundColor('#059669')
-                      .fontColor('#FFFFFF')
-                      .enabled(!this.sftpBusy)
-                      .onClick(() => { this.pickAndDownloadFile(entry); })
-                  }
-
-                  Stack() {
-                    SymbolGlyph($r('sys.symbol.trash'))
-                      .fontSize(14)
-                      .fontColor(['#9CA3AF'])
-                  }
-                  .width(28)
-                  .height(28)
-                  .borderRadius(14)
-                  .backgroundColor('#14FFFFFF')
-                  .onClick(() => {
-                    if (!this.sftpBusy) {
-                      const target = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', entry.name);
-                      macshare.sftpRemove(target, entry.isDir);
-                    }
-                  })
-                }
-                .width('100%')
-                .padding({ left: 10, right: 8, top: 8, bottom: 8 })
-                .borderRadius(12)
-                .backgroundColor('#14FFFFFF')
-                .onClick(() => {
-                  if (entry.isDir && !this.sftpBusy) {
-                    const nextDir = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', entry.name);
-                    macshare.sftpListDir(nextDir);
-                  }
-                })
-              }
-            }, (entry: SftpEntry) => `${this.sftpPath}/${entry.name}_${entry.isDir ? 1 : 0}_${entry.size}`)
-          }
-          .width('100%')
-          .layoutWeight(1)
-          .scrollBar(BarState.Auto)
-        }
-        }
-      }
-      .width('92%')
-      .height('78%')
-      .constraintSize({ maxWidth: 460 })
-      .padding(14)
-      .borderRadius(20)
-      .backgroundColor('#F2111827')
-      .border({ width: 0.8, color: '#26FFFFFF' })
-      .shadow({ radius: 24, color: '#80000000', offsetX: 0, offsetY: 8 })
-      .onTouch((e: TouchEvent) => { e.stopPropagation(); })
-    }
-    .width('100%')
-    .height('100%')
-  }
-
-  @Builder
-  buildSessionSwitcher() {
-    Stack({ alignContent: Alignment.Top }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#66000000')
-        .onClick(() => { this.showSwitcher = false; })
-
-      Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          Text('切换远程会话')
-            .fontSize(15)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#F9FAFB')
-            .layoutWeight(1)
-
-          if (this.bgMacAlive || this.bgRdpAlive || this.bgSshAlive) {
-            Button('全部断开')
-              .fontSize(11)
-              .height(26)
-              .padding({ left: 10, right: 10 })
-              .borderRadius(13)
-              .backgroundColor('#33EF4444')
-              .fontColor('#FCA5A5')
-              .onClick(() => {
-                if (this.bgSshAlive) this.doSshDisconnect();
-                this.doDisconnectAll();
-              })
-          }
-
-          Stack() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(14)
-              .fontColor(['#9CA3AF'])
-          }
-          .width(28)
-          .height(28)
-          .borderRadius(14)
-          .backgroundColor('#1FFFFFFF')
-          .onClick(() => { this.showSwitcher = false; })
-        }
-        .width('100%')
-
-        Text('Mac 屏幕共享、Windows RDP 与 SSH 可同时在线，点击绿色「在线」主机可 0 秒瞬切')
-          .fontSize(11)
-          .fontColor('#9CA3AF')
-          .width('100%')
-
-        Scroll() {
-          Column({ space: 10 }) {
-            if (this.recentHosts.length > 0) {
-              Text('Mac 屏幕共享')
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#93C5FD')
-                .width('100%')
-
-              ForEach(this.recentHosts, (item: HostProfile) => {
-                Row({ space: 8 }) {
-                  Column({ space: 2 }) {
-                    Text(item.alias ? item.alias : item.host)
-                      .fontSize(13)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor('#F9FAFB')
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(`${item.username}@${item.host}`)
-                      .fontSize(11)
-                      .fontColor('#9CA3AF')
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-
-                  if (this.connected && !this.sshActive && this.activeSessionKind === 'mac'
-                    && `${item.username.trim()}@${item.host.trim()}` === this.activeMacHostKey) {
-                    Text('当前')
-                      .fontSize(11)
-                      .fontColor('#FFFFFF')
-                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                      .borderRadius(10)
-                      .backgroundColor('#2563EB')
-                  } else if (this.bgMacAlive
-                    && `${item.username.trim()}@${item.host.trim()}` === this.activeMacHostKey) {
-                    Text('在线 · 秒切')
-                      .fontSize(11)
-                      .fontColor('#D1FAE5')
-                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                      .borderRadius(10)
-                      .backgroundColor('#059669')
-                    Stack() {
-                      SymbolGlyph($r('sys.symbol.xmark'))
-                        .fontSize(11)
-                        .fontColor(['#FCA5A5'])
-                    }
-                    .width(24)
-                    .height(24)
-                    .borderRadius(12)
-                    .backgroundColor('#26EF4444')
-                    .onClick(() => this.disconnectBgSession('mac'))
-                  } else {
-                    Text('切换')
-                      .fontSize(11)
-                      .fontColor('#9CA3AF')
-                  }
-                }
-                .width('100%')
-                .padding({ left: 12, right: 10, top: 10, bottom: 10 })
-                .borderRadius(12)
-                .backgroundColor('#16FFFFFF')
-                .onClick(() => this.switchFromSwitcherToMac(item))
-              }, (item: HostProfile) => `sw_mac_${item.username}@${item.host}`)
-            }
-
-            if (this.rdpHosts.length > 0) {
-              Text('Windows RDP')
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#6EE7B7')
-                .width('100%')
-
-              ForEach(this.rdpHosts, (item: RdpHostProfile) => {
-                Row({ space: 8 }) {
-                  Column({ space: 2 }) {
-                    Text(item.alias ? item.alias : item.host)
-                      .fontSize(13)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor('#F9FAFB')
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(`${item.username}@${item.host}:${item.port}`)
-                      .fontSize(11)
-                      .fontColor('#9CA3AF')
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-
-                  if (this.connected && !this.sshActive && this.activeSessionKind === 'rdp'
-                    && `${item.username.trim()}@${item.host.trim()}:${item.port}` === this.activeRdpHostKey) {
-                    Text('当前')
-                      .fontSize(11)
-                      .fontColor('#FFFFFF')
-                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                      .borderRadius(10)
-                      .backgroundColor('#2563EB')
-                  } else if (this.bgRdpAlive
-                    && `${item.username.trim()}@${item.host.trim()}:${item.port}` === this.activeRdpHostKey) {
-                    Text('在线 · 秒切')
-                      .fontSize(11)
-                      .fontColor('#D1FAE5')
-                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                      .borderRadius(10)
-                      .backgroundColor('#059669')
-                    Stack() {
-                      SymbolGlyph($r('sys.symbol.xmark'))
-                        .fontSize(11)
-                        .fontColor(['#FCA5A5'])
-                    }
-                    .width(24)
-                    .height(24)
-                    .borderRadius(12)
-                    .backgroundColor('#26EF4444')
-                    .onClick(() => this.disconnectBgSession('rdp'))
-                  } else {
-                    Text('切换')
-                      .fontSize(11)
-                      .fontColor('#9CA3AF')
-                  }
-                }
-                .width('100%')
-                .padding({ left: 12, right: 10, top: 10, bottom: 10 })
-                .borderRadius(12)
-                .backgroundColor('#16FFFFFF')
-                .onClick(() => this.switchFromSwitcherToRdp(item))
-              }, (item: RdpHostProfile) => `sw_rdp_${item.username}@${item.host}:${item.port}`)
-            }
-
-            if (this.sshHosts.length > 0) {
-              Text('SSH 终端')
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FCD34D')
-                .width('100%')
-
-              ForEach(this.sshHosts, (item: SshHostProfile) => {
-                Row({ space: 8 }) {
-                  Column({ space: 2 }) {
-                    Text(item.alias ? item.alias : item.host)
-                      .fontSize(13)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor('#F9FAFB')
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(`${item.username}@${item.host}:${item.port}`)
-                      .fontSize(11)
-                      .fontColor('#9CA3AF')
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-
-                  if (this.sshActive
-                    && `${item.username.trim()}@${item.host.trim()}:${item.port}` === this.activeSshHostKey) {
-                    Text('当前')
-                      .fontSize(11)
-                      .fontColor('#FFFFFF')
-                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                      .borderRadius(10)
-                      .backgroundColor('#2563EB')
-                  } else if (this.bgSshAlive
-                    && `${item.username.trim()}@${item.host.trim()}:${item.port}` === this.activeSshHostKey) {
-                    Text('在线 · 秒切')
-                      .fontSize(11)
-                      .fontColor('#D1FAE5')
-                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                      .borderRadius(10)
-                      .backgroundColor('#059669')
-                    Stack() {
-                      SymbolGlyph($r('sys.symbol.xmark'))
-                        .fontSize(11)
-                        .fontColor(['#FCA5A5'])
-                    }
-                    .width(24)
-                    .height(24)
-                    .borderRadius(12)
-                    .backgroundColor('#26EF4444')
-                    .onClick(() => this.disconnectBgSession('ssh'))
-                  } else {
-                    Text('切换')
-                      .fontSize(11)
-                      .fontColor('#9CA3AF')
-                  }
-                }
-                .width('100%')
-                .padding({ left: 12, right: 10, top: 10, bottom: 10 })
-                .borderRadius(12)
-                .backgroundColor('#16FFFFFF')
-                .onClick(() => this.switchFromSwitcherToSsh(item))
-              }, (item: SshHostProfile) => `sw_ssh_${item.username}@${item.host}:${item.port}`)
-            }
-          }
-          .width('100%')
-        }
-        .constraintSize({ maxHeight: '62%' })
-        .scrollBar(BarState.Auto)
-      }
-      .width('90%')
-      .constraintSize({ maxWidth: 400 })
-      .margin({ top: 54 })
-      .padding(14)
-      .borderRadius(18)
-      .backgroundColor('#F0111827')
-      .border({ width: 0.8, color: '#26FFFFFF' })
-      .shadow({ radius: 22, color: '#66000000', offsetX: 0, offsetY: 8 })
-      .onTouch((e: TouchEvent) => { e.stopPropagation(); })
     }
     .width('100%')
     .height('100%')
@@ -6130,7 +4858,34 @@ struct Index {
 
       // 全屏交互式 SSH 终端
       if (this.sshActive) {
-        this.SshTerminalOverlay()
+        SshTerminalView({
+          sshTitle: this.sshTitle,
+          sshConnected: this.sshConnected,
+          sshStateText: this.sshStateText,
+          sshOutput: this.sshOutput,
+          sshFontSize: this.sshFontSize,
+          sshInput: $sshInput,
+          imeHeightVp: this.imeHeightVp,
+          aliveCount: this.aliveSessionCount(),
+          sshScroller: this.sshScroller,
+          onFontSizeDelta: (delta: number) => {
+            const next = this.sshFontSize + delta;
+            if (next >= 10 && next <= 22) {
+              this.sshFontSize = next;
+              this.savePreferences();
+              macshare.sshResize(this.calcSshCols(), this.calcSshRows());
+            }
+          },
+          onClearOutput: () => { this.sshOutput = ''; },
+          onCopyOutput: () => this.copySshOutput(),
+          onOpenFiles: () => this.openFileModal(),
+          onOpenSwitcher: () => this.openSwitcher(),
+          onDisconnect: () => this.doSshDisconnect(),
+          onSendSeq: (seq: string) => this.sendSshSeq(seq),
+          onSendCommandLine: () => this.sendSshCommandLine(),
+          onPaste: () => this.pasteToSsh(),
+          onToast: (msg: string) => this.showToast(msg)
+        })
       }
 
       // 添加 / 编辑主机弹窗
@@ -6804,11 +5559,107 @@ struct Index {
       }
 
       if (this.showSwitcher && (this.connected || this.sshActive)) {
-        this.buildSessionSwitcher()
+        SessionSwitcherSheet({
+          connected: this.connected,
+          sshActive: this.sshActive,
+          activeSessionKind: this.activeSessionKind,
+          bgMacAlive: this.bgMacAlive,
+          bgRdpAlive: this.bgRdpAlive,
+          bgSshAlive: this.bgSshAlive,
+          activeMacHostKey: this.activeMacHostKey,
+          activeRdpHostKey: this.activeRdpHostKey,
+          activeSshHostKey: this.activeSshHostKey,
+          recentHosts: this.recentHosts,
+          rdpHosts: this.rdpHosts,
+          sshHosts: this.sshHosts,
+          onClose: () => { this.showSwitcher = false; },
+          onDisconnectAll: () => {
+            if (this.bgSshAlive) this.doSshDisconnect();
+            this.doDisconnectAll();
+          },
+          onSelectMac: (item: HostProfile) => { this.switchFromSwitcherToMac(item); },
+          onSelectRdp: (item: RdpHostProfile) => { this.switchFromSwitcherToRdp(item); },
+          onSelectSsh: (item: SshHostProfile) => { this.switchFromSwitcherToSsh(item); },
+          onDisconnectBg: (kind: 'mac' | 'rdp' | 'ssh') => { this.disconnectBgSession(kind); }
+        })
       }
 
       if (this.showFileModal && (this.connected || this.sshActive)) {
-        this.buildFileTransferModal()
+        FileTransferSheet({
+          rdpShareMode: this.rdpShareMode,
+          macFsMode: this.macFsMode,
+          connected: this.connected,
+          sshActive: this.sshActive,
+          activeSessionKind: this.activeSessionKind,
+          sftpHostLabel: this.sftpHostLabel,
+          rdpShareEntries: this.rdpShareEntries,
+          macClipImgSize: this.macClipImgSize,
+          macFsOnline: this.macFsOnline,
+          macFsNeedToken: this.macFsNeedToken,
+          macFsToken: $macFsToken,
+          macFsPath: this.macFsPath,
+          macFsEntries: this.macFsEntries,
+          macFsBusy: this.macFsBusy,
+          macFsError: this.macFsError,
+          sftpConnected: this.sftpConnected,
+          sftpBusy: this.sftpBusy,
+          sftpStateText: this.sftpStateText,
+          sftpErrorText: this.sftpErrorText,
+          sftpPath: this.sftpPath,
+          sftpHomePath: this.sftpHomePath,
+          sftpEntries: this.sftpEntries,
+          sftpTransferOp: this.sftpTransferOp,
+          sftpTransferName: this.sftpTransferName,
+          sftpTransferred: this.sftpTransferred,
+          sftpTotal: this.sftpTotal,
+          showNewFolderInput: $showNewFolderInput,
+          newFolderName: $newFolderName,
+          onClose: () => this.closeFileModal(),
+          onPickAndAddToRdpShare: () => { this.pickAndAddToRdpShare(); },
+          onRefreshRdpShareList: () => this.refreshRdpShareList(),
+          onSaveFromRdpShare: (entry: SftpEntry) => { this.saveFromRdpShare(entry); },
+          onDeleteFromRdpShare: (entry: SftpEntry) => this.deleteFromRdpShare(entry),
+          onPickAndUploadMacFs: () => { this.pickAndUploadMacFs(); },
+          onRefreshMacFs: () => {
+            if (this.macFsToken) {
+              this.loadMacFsDir(this.macFsPath);
+            } else {
+              MacFileClient.ping(this.host.trim()).then((ok: boolean) => { this.macFsOnline = ok; });
+            }
+          },
+          onRedetectMacFs: () => {
+            MacFileClient.ping(this.host.trim()).then((ok: boolean) => {
+              this.macFsOnline = ok;
+              if (ok && this.macFsToken) this.loadMacFsDir(this.macFsPath);
+            });
+          },
+          onOpenMacSftpFallback: () => this.openMacSftpFallback(),
+          onLoadMacFsDir: (relPath: string) => { this.loadMacFsDir(relPath); },
+          onCreateMacFsFolder: () => { this.createMacFsFolder(); },
+          onPickAndDownloadMacFs: (entry: SftpEntry) => { this.pickAndDownloadMacFs(entry); },
+          onDeleteMacFsEntry: (entry: SftpEntry) => { this.deleteMacFsEntry(entry); },
+          onPickAndSendMacClipImage: () => { this.pickAndSendMacClipImage(); },
+          onSaveMacClipImage: () => { this.saveMacClipImage(); },
+          onPickAndUploadSftp: () => { this.pickAndUploadFile(); },
+          onSftpListDir: (path: string) => macshare.sftpListDir(path),
+          onSftpGoParent: () => macshare.sftpListDir(this.parentRemotePath(this.sftpPath)),
+          onSftpGoSubdir: (sub: string) => macshare.sftpListDir(this.joinRemotePath(this.sftpHomePath, sub)),
+          onCreateSftpFolder: () => this.createRemoteFolder(),
+          onSftpCancel: () => macshare.sftpCancel(),
+          onPickAndDownloadSftp: (entry: SftpEntry) => { this.pickAndDownloadFile(entry); },
+          onSftpRemove: (entry: SftpEntry) => {
+            if (!this.sftpBusy) {
+              const target = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', entry.name);
+              macshare.sftpRemove(target, entry.isDir);
+            }
+          },
+          onSftpEnterDir: (entry: SftpEntry) => {
+            if (entry.isDir && !this.sftpBusy) {
+              const nextDir = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', entry.name);
+              macshare.sftpListDir(nextDir);
+            }
+          }
+        })
       }
 
       // Mac Finder 一键推送到手机：实时浮窗接收条（支持单文件与多文件批量保存 + 实时进度）

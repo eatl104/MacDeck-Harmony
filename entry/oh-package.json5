@@ -4,7 +4,7 @@
   "description": "Entry module for MacScreenShare420",
   "main": "",
   "author": "",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "dependencies": {
     "libmacshare.so": "file:./src/main/cpp/types/libmacshare"
   }
