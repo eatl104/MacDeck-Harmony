@@ -1,0 +1,56 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "MacDeck: Native HarmonyOS multi-protocol remote desktop & SSH client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "MacDeck Remote Desktop (macOS Screen Sharing, Windows RDP, SSH)"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "MacDeck"
+    },
+    {
+      "name": "mic_reason",
+      "value": "Used for direct voice-to-text input on remote desktops"
+    },
+    {
+      "name": "nav_hosts",
+      "value": "Hosts"
+    },
+    {
+      "name": "nav_settings",
+      "value": "Settings"
+    },
+    {
+      "name": "btn_connect",
+      "value": "Connect"
+    },
+    {
+      "name": "btn_disconnect",
+      "value": "Disconnect"
+    },
+    {
+      "name": "btn_files",
+      "value": "Files"
+    },
+    {
+      "name": "btn_keyboard",
+      "value": "Keyboard"
+    },
+    {
+      "name": "btn_refresh_frame",
+      "value": "Refresh"
+    },
+    {
+      "name": "status_online",
+      "value": "Online"
+    },
+    {
+      "name": "cert_retrust",
+      "value": "Re-trust Server Certificate"
+    }
+  ]
+}

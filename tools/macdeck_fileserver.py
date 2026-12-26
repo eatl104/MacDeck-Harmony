@@ -369,6 +369,18 @@ def make_handler(cfg):
             if not self._check_lan_and_auth(require_token=True):
                 return
 
+            if parsed.path == "/api/stat":
+                rel = qs.get("path", [""])[0]
+                target = safe_resolve(root_real, rel)
+                if not target or not os.path.isfile(target):
+                    self._send_json(200, {"ok": True, "exists": False, "size": 0})
+                    return
+                try:
+                    self._send_json(200, {"ok": True, "exists": True, "size": os.path.getsize(target)})
+                except OSError:
+                    self._send_json(200, {"ok": True, "exists": False, "size": 0})
+                return
+
             if parsed.path == "/api/clipboard":
                 kind = qs.get("type", ["text"])[0]
                 if kind == "image":
@@ -543,6 +555,20 @@ def make_handler(cfg):
                 return
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path == "/api/clipboard":
+                clen = int(self.headers.get("Content-Length", "0") or "0")
+                if clen > 0 and clen <= 1024 * 1024:
+                    raw = self.rfile.read(clen)
+                    try:
+                        payload = json.loads(raw.decode("utf-8", errors="replace"))
+                        txt = payload.get("text", "")
+                        if isinstance(txt, str) and txt:
+                            subprocess.run(["pbcopy"], input=txt.encode("utf-8"), timeout=3)
+                    except Exception:
+                        pass
+                self._send_json(200, {"ok": True})
+                return
 
             if parsed.path == "/api/mkdir":
                 rel = qs.get("path", [""])[0]
@@ -839,9 +865,19 @@ def main():
         install_launchagent(script_abs)
     if args.show_token or args.install_finder_action or args.install_launchagent:
         if args.show_token:
-            print(f"HTTPS URL : https://{get_lan_ip()}:{cfg['port']}")
+            lan = get_lan_ip()
+            fp = get_cert_fingerprint()
+            pair_uri = f"macdeck://pair?host={lan}&port={cfg['port']}&token={cfg['token']}&os=mac&fp={urllib.parse.quote(fp)}"
+            print(f"HTTPS URL : https://{lan}:{cfg['port']}")
             print(f"Share Dir : {cfg['root']}")
             print(f"Token     : {cfg['token']}")
+            print(f"Cert SHA256: {fp}")
+            print(f"Pair URI  : {pair_uri}")
+            try:
+                if shutil.which("qrencode"):
+                    subprocess.run(["qrencode", "-t", "ANSIUTF8", pair_uri], check=False)
+            except Exception:
+                pass
         return
 
     run_server(cfg)

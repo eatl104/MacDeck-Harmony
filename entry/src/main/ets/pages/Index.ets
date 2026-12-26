@@ -6,9 +6,10 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { mdns } from '@kit.NetworkKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
+import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { SecureVault } from '../utils/SecureVault';
 import { VoiceInputController } from '../utils/VoiceInput';
-import { MacFileClient, MacInboxItem } from '../utils/MacFileClient';
+import { MacCertPinResult, MacFileClient, MacInboxItem, MacTransferRecord } from '../utils/MacFileClient';
 import { IncomingShareItem } from '../entryability/EntryAbility';
 import {
   DiscoveredMac,
@@ -32,6 +33,7 @@ import {
 import { SshTerminalView } from '../components/SshTerminalView';
 import { SessionSwitcherSheet } from '../components/SessionSwitcherSheet';
 import { FileTransferSheet } from '../components/FileTransferSheet';
+import { VirtualMouseOverlay } from '../components/VirtualMouseOverlay';
 
 const PREF_NAME = 'macshare_prefs';
 const MOVE_THROTTLE_MS = 16; // ~60Hz pointer move cap
@@ -59,7 +61,17 @@ struct Index {
   @State audioMuted: boolean = true;
 
   // Display, input & interaction preferences
-  @State connected: boolean = false;
+  @State @Watch('onSessionModeChanged') connected: boolean = false;
+  @State autoHideTopBar: boolean = false;
+  @State onlineHosts: Record<string, boolean> = {};
+  @State customShortcuts: QuickKey[] = [
+    { label: '⌘S', keysym: 0x0073, mod: 1 },
+    { label: '⌘Z', keysym: 0x007A, mod: 1 },
+    { label: '⌘W', keysym: 0x0077, mod: 1 },
+    { label: 'Alt+Tab', keysym: 0xFF09, mod: 2 },
+    { label: 'Win+D', keysym: 0x0064, mod: 1 },
+  ];
+  private topBarAutoHideTimer: number = -1;
   @State showPanel: boolean = false; // 会话中弹出设置弹窗
   @State homeTab: number = 0; // 0=远程主机首页, 1=设置页
   @State searchQuery: string = '';
@@ -110,6 +122,8 @@ struct Index {
   @State macFsEntries: SftpEntry[] = [];
   @State macFsBusy: boolean = false;
   @State macFsError: string = '';
+  @State macFsCertFp: string = '';
+  @State transferHistory: MacTransferRecord[] = [];
   @State pendingInboxItems: MacInboxItem[] = [];
   @State rdpInboxItems: SftpEntry[] = [];
   @State inboxDownloadingId: string = '';
@@ -127,7 +141,7 @@ struct Index {
   private lastSshPassword: string = '';
 
   // SSH terminal session state
-  @State sshActive: boolean = false;
+  @State @Watch('onSessionModeChanged') sshActive: boolean = false;
   @State sshConnected: boolean = false;
   @State sshTitle: string = '';
   @State sshStateText: string = '';
@@ -254,11 +268,15 @@ struct Index {
     this.registerImeHeightListener();
     this.processPendingIncomingShares();
     this.startInboxPolling();
+    this.probeHomeHostsOnline();
   }
 
   onPageShow(): void {
     this.pageVisible = true;
     this.processPendingIncomingShares();
+    if (!this.connected && !this.sshActive) {
+      this.probeHomeHostsOnline();
+    }
     if (this.shouldAutoReconnect && !this.connected) {
       const canMac = this.activeSessionKind !== 'rdp' && !!this.host.trim() && !!this.username.trim();
       const canRdp = this.activeSessionKind === 'rdp' && this.lastRdpProfile !== null;
@@ -306,8 +324,192 @@ struct Index {
     }, delayMs);
   }
 
+  private onSessionModeChanged(): void {
+    const inSession = this.connected || this.sshActive;
+    this.applyImmersiveBar(inSession);
+    if (this.connected && this.showTopBar) {
+      this.scheduleTopBarAutoHide();
+    } else {
+      this.clearTopBarAutoHide();
+    }
+    if (!inSession) {
+      this.probeHomeHostsOnline();
+    }
+  }
+
+  private applyImmersiveBar(immersive: boolean): void {
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    window.getLastWindow(ctx).then((win: window.Window) => {
+      try {
+        win.setWindowSystemBarEnable(immersive ? [] : ['status', 'navigation']);
+      } catch (_e) {}
+    }).catch(() => {});
+  }
+
+  private clearTopBarAutoHide(): void {
+    if (this.topBarAutoHideTimer !== -1) {
+      clearTimeout(this.topBarAutoHideTimer);
+      this.topBarAutoHideTimer = -1;
+    }
+  }
+
+  private scheduleTopBarAutoHide(): void {
+    this.clearTopBarAutoHide();
+    if (!this.autoHideTopBar || !this.connected || !this.showTopBar) return;
+    this.topBarAutoHideTimer = setTimeout(() => {
+      this.topBarAutoHideTimer = -1;
+      if (this.autoHideTopBar && this.connected && !this.showPanel && !this.showSwitcher && !this.showFileModal) {
+        this.showTopBar = false;
+      }
+    }, 5000);
+  }
+
+  private probeHomeHostsOnline(): void {
+    const ips: string[] = [];
+    for (let i = 0; i < this.recentHosts.length; i++) {
+      const ip = this.recentHosts[i].host.trim();
+      if (ip && ips.indexOf(ip) < 0) ips.push(ip);
+    }
+    for (let i = 0; i < this.rdpHosts.length; i++) {
+      const ip = this.rdpHosts[i].host.trim();
+      if (ip && ips.indexOf(ip) < 0) ips.push(ip);
+    }
+    for (let i = 0; i < ips.length; i++) {
+      const targetIp = ips[i];
+      MacFileClient.pingInfo(targetIp).then((info: MacCertPinResult) => {
+        if (this.onlineHosts[targetIp] !== info.ok) {
+          const next: Record<string, boolean> = {};
+          const keys = Object.keys(this.onlineHosts);
+          for (let k = 0; k < keys.length; k++) {
+            next[keys[k]] = this.onlineHosts[keys[k]];
+          }
+          next[targetIp] = info.ok;
+          this.onlineHosts = next;
+        }
+      });
+    }
+  }
+
+  private recordTransfer(direction: 'up' | 'down', name: string, size: number, host: string, ok: boolean): void {
+    const rec: MacTransferRecord = {
+      id: `${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+      direction: direction,
+      name: name,
+      size: size,
+      host: host,
+      ok: ok,
+      ts: Date.now()
+    };
+    const next = [rec].concat(this.transferHistory).slice(0, 30);
+    this.transferHistory = next;
+    this.savePreferences();
+  }
+
+  private triggerFrameRefresh(): void {
+    this.triggerHaptic();
+    if (!this.connected) return;
+    if (this.fps === 0) {
+      if (this.activeSessionKind === 'rdp' && this.lastRdpProfile) {
+        this.showToast('画面无帧率，正在快速重连 RDP...');
+        this.doRdpConnect(this.lastRdpProfile, this.lastRdpPassword, true);
+      } else if (this.host.trim() && this.username.trim()) {
+        this.showToast('画面无帧率，正在快速重连 Mac...');
+        this.doConnect(true);
+      }
+      return;
+    }
+    macshare.sendPointer(this.cursorX, this.cursorY, 0);
+    this.showToast('已请求刷新画面');
+  }
+
+  private async retrustActiveLanCert(): Promise<void> {
+    const h = this.getActiveFsHost();
+    if (!h) return;
+    this.macFsBusy = true;
+    const res = await MacFileClient.retrustCert(h);
+    this.macFsBusy = false;
+    if (res.ok) {
+      this.macFsCertFp = res.fingerprint;
+      this.macFsError = '';
+      this.showToast('已更新并信任新证书');
+      if (this.macFsToken.trim()) {
+        await this.loadMacFsDir(this.macFsPath);
+      }
+    } else {
+      this.showToast(res.error || '获取证书失败');
+    }
+  }
+
+  private async scanPairQrCode(): Promise<void> {
+    const ctx = this.getAbilityContext();
+    if (!ctx) return;
+    try {
+      const options: scanBarcode.ScanOptions = {
+        scanTypes: [scanCore.ScanType.QR_CODE],
+        enableMultiMode: false,
+        enableAlbum: true
+      };
+      const result: scanBarcode.ScanResult = await scanBarcode.startScanForResult(ctx, options);
+      const raw = result && result.originalValue ? result.originalValue.trim() : '';
+      if (!raw) return;
+      const parsed = MacFileClient.parsePairUri(raw);
+      if (parsed) {
+        this.macFsTargetHost = parsed.host;
+        this.macFsToken = parsed.token;
+        this.sftpHostLabel = `${parsed.os === 'win' ? 'Windows' : 'Mac'} 安全文件服务 (https://${parsed.host}:${parsed.port})`;
+        this.showToast(`扫码成功: ${parsed.host}`);
+        await this.loadMacFsDir('');
+      } else {
+        this.macFsToken = raw;
+        await this.loadMacFsDir('');
+      }
+    } catch (_e) {
+      this.showToast('扫码取消或当前设备不支持扫码');
+    }
+  }
+
+  private async pullLanClipboard(): Promise<void> {
+    const h = this.getActiveFsHost();
+    const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
+    if (!h || !tok) return;
+    const txt = await MacFileClient.getClipboardText(h, tok);
+    if (!txt) {
+      this.showToast('电脑剪贴板暂无文字');
+      return;
+    }
+    try {
+      const pb = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
+      await pb.setData(data);
+      this.showToast(`已读取电脑剪贴板 (${txt.length} 字)`);
+    } catch (_e) {
+      this.showToast('写入手机剪贴板失败');
+    }
+  }
+
+  private async pushLanClipboard(): Promise<void> {
+    const h = this.getActiveFsHost();
+    const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
+    if (!h || !tok) return;
+    try {
+      const pb = pasteboard.getSystemPasteboard();
+      const data = await pb.getData();
+      const txt = data ? data.getPrimaryText() : '';
+      if (!txt) {
+        this.showToast('手机剪贴板暂无文字');
+        return;
+      }
+      const ok = await MacFileClient.setClipboardText(h, tok, txt);
+      this.showToast(ok ? `已发送到电脑剪贴板 (${txt.length} 字)` : '发送剪贴板失败');
+    } catch (_e) {
+      this.showToast('未获剪贴板权限或读取失败');
+    }
+  }
+
   aboutToDisappear(): void {
     this.clearReconnectTimer();
+    this.clearTopBarAutoHide();
     this.clearLongPressTimer();
     this.stopKeyRepeat();
     this.stopLanScan();
@@ -496,6 +698,16 @@ struct Index {
         this.rdpHosts = [];
       }
       this.sshFontSize = this.pref.getSync('sshFontSize', 13) as number;
+      this.autoHideTopBar = this.pref.getSync('autoHideTopBar', false) as boolean;
+      const rawHist = this.pref.getSync('transferHistory', '[]') as string;
+      try {
+        const parsedHist = JSON.parse(rawHist) as MacTransferRecord[];
+        if (Array.isArray(parsedHist)) {
+          this.transferHistory = parsedHist.slice(0, 30);
+        }
+      } catch (_e5) {
+        this.transferHistory = [];
+      }
 
       // 兼容旧版本：若已有 host/username 但列表为空，自动迁移为第一条主机卡片
       if (this.recentHosts.length === 0 && this.host.trim() && this.username.trim()) {
@@ -588,6 +800,8 @@ struct Index {
       this.pref.putSync('rdpHosts', JSON.stringify(this.rdpHosts));
       this.pref.putSync('sshHosts', JSON.stringify(this.sshHosts));
       this.pref.putSync('sshFontSize', this.sshFontSize);
+      this.pref.putSync('autoHideTopBar', this.autoHideTopBar);
+      this.pref.putSync('transferHistory', JSON.stringify(this.transferHistory.slice(0, 30)));
       this.pref.flush();
     } catch (_e) {
       // Ignore flush errors
@@ -2279,6 +2493,7 @@ struct Index {
         return;
       }
       await MacFileClient.ackInbox(h, tok, item.id);
+      this.recordTransfer('down', item.name, item.size, h, true);
       this.pendingInboxItems = this.pendingInboxItems.filter((x: MacInboxItem) => x.id !== item.id);
       this.showToast(`已保存到手机: ${item.name}`);
     } catch (_e) {
@@ -2474,8 +2689,16 @@ struct Index {
   }
 
   private async loadMacFsDir(relPath: string): Promise<void> {
-    const h = this.getActiveFsHost();
-    const tok = this.macFsToken.trim();
+    let h = this.getActiveFsHost();
+    let tok = this.macFsToken.trim();
+    const pair = MacFileClient.parsePairUri(tok);
+    if (pair) {
+      h = pair.host;
+      tok = pair.token;
+      this.macFsTargetHost = h;
+      this.macFsToken = tok;
+      this.sftpHostLabel = `${pair.os === 'win' ? 'Windows' : 'Mac'} 安全文件服务 (https://${h}:${pair.port})`;
+    }
     if (!h || !tok) {
       this.macFsNeedToken = true;
       return;
@@ -2525,9 +2748,11 @@ struct Index {
       const res = await MacFileClient.uploadFromUri(h, tok, rel, uri);
       this.macFsBusy = false;
       if (res.ok) {
+        this.recordTransfer('up', fname, 0, h, true);
         this.showToast(`上传完成: ${fname}`);
         await this.loadMacFsDir(this.macFsPath);
       } else {
+        this.recordTransfer('up', fname, 0, h, false);
         this.showToast(res.error || '上传失败');
       }
     } catch (_e) {
@@ -2556,9 +2781,11 @@ struct Index {
       fileIo.closeSync(dst);
       this.macFsBusy = false;
       if (!dl.ok) {
+        this.recordTransfer('down', entry.name, entry.size, h, false);
         this.showToast(dl.error || '下载失败', 3500);
         return;
       }
+      this.recordTransfer('down', entry.name, entry.size, h, true);
       this.showToast(`下载完成: ${entry.name}`);
     } catch (_e) {
       this.macFsBusy = false;
@@ -2628,14 +2855,16 @@ struct Index {
     this.sftpHostLabel = `${label} 安全文件服务 (https://${h}:15910)`;
     this.macFsToken = SecureVault.loadPassword(h, '__macfs_token__');
     this.macFsError = '';
+    this.macFsCertFp = '';
     this.macFsPath = '';
     this.macFsEntries = [];
     this.macFsOnline = false;
     this.macFsNeedToken = !this.macFsToken;
     this.showFileModal = true;
-    MacFileClient.ping(h).then((ok: boolean) => {
-      this.macFsOnline = ok;
-      if (ok && this.macFsToken) {
+    MacFileClient.pingInfo(h).then((info: MacCertPinResult) => {
+      this.macFsOnline = info.ok;
+      if (info.fingerprint) this.macFsCertFp = info.fingerprint;
+      if (info.ok && this.macFsToken) {
         this.loadMacFsDir(this.macFsPath);
       }
     });
@@ -3330,137 +3559,6 @@ struct Index {
     }
   }
 
-  // 经典环形跟随式虚拟鼠标盘（中间圆圈拖动移动鼠标 / 左侧左键 / 右侧右键 / 上方拖选锁 / 下方滚轮）
-  @Builder
-  VirtualMouseOverlay() {
-    Stack({ alignContent: Alignment.Center }) {
-      // 正上方小圆：拖选锁（点一下按住左键，拖动中间圆圈直接框选文字/拖窗口）
-      Stack() {
-        Text(this.vMouseDragLock ? '锁' : '选')
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.vMouseDragLock ? '#FFFFFF' : '#374151')
-      }
-      .width(34)
-      .height(34)
-      .borderRadius(17)
-      .backgroundColor(this.vMouseDragLock ? '#D90A59F7' : '#B8C4CDD5')
-      .border({ width: 1.5, color: this.vMouseDragLock ? '#FFFFFF' : '#994B5563' })
-      .position({ x: 67, y: 4 })
-      .onTouch((e: TouchEvent) => { e.stopPropagation(); })
-      .onClick(() => this.setVMouseDragLock(!this.vMouseDragLock))
-
-      // 右上角小圆：关闭虚拟鼠标
-      Stack() {
-        SymbolGlyph($r('sys.symbol.xmark'))
-          .fontSize(12)
-          .fontColor(['#1F2937'])
-      }
-      .width(26)
-      .height(26)
-      .borderRadius(13)
-      .backgroundColor('#C8C4CDD5')
-      .border({ width: 1.2, color: '#884B5563' })
-      .position({ x: 136, y: 4 })
-      .onTouch((e: TouchEvent) => { e.stopPropagation(); })
-      .onClick(() => {
-        if (this.vMouseDragLock) this.setVMouseDragLock(false);
-        this.showVirtualMouse = false;
-      })
-
-      // 左侧大弧形条：鼠标左键（轻点单击，按住不放持续左键）
-      Stack() {
-        Text('左')
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.vMouseDragLock ? '#FFFFFF' : '#374151')
-      }
-      .width(34)
-      .height(92)
-      .borderRadius({ topLeft: 28, bottomLeft: 28, topRight: 16, bottomRight: 16 })
-      .backgroundColor(this.vMouseDragLock ? '#D90A59F7' : '#B8C4CDD5')
-      .border({ width: 1.5, color: this.vMouseDragLock ? '#FFFFFF' : '#994B5563' })
-      .position({ x: 10, y: 38 })
-      .onTouch((e: TouchEvent) => {
-        e.stopPropagation();
-        if (this.readOnly) return;
-        if (e.type === TouchType.Down) {
-          this.triggerHaptic();
-          macshare.sendPointer(this.cursorX, this.cursorY, 1);
-        } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
-          if (!this.vMouseDragLock) {
-            macshare.sendPointer(this.cursorX, this.cursorY, 0);
-          }
-        }
-      })
-
-      // 正中间大圆圈：按住拖动实时移动鼠标（+ 同步移动盘身），轻点=左键单击
-      Stack() {
-        Column()
-          .width(10)
-          .height(10)
-          .borderRadius(5)
-          .backgroundColor('#66374151')
-      }
-      .width(64)
-      .height(64)
-      .borderRadius(32)
-      .backgroundColor('#C4C4CDD5')
-      .border({ width: 1.8, color: '#AA4B5563' })
-      .shadow({ radius: 10, color: '#26000000', offsetX: 0, offsetY: 3 })
-      .onTouch((e: TouchEvent) => this.handleVMouseBodyTouch(e))
-
-      // 右侧大弧形条：鼠标右键（若处于拖选锁定，先自动结束锁定抬起左键再弹出右键菜单）
-      Stack() {
-        Text('右')
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#374151')
-      }
-      .width(34)
-      .height(92)
-      .borderRadius({ topLeft: 16, bottomLeft: 16, topRight: 28, bottomRight: 28 })
-      .backgroundColor('#B8C4CDD5')
-      .border({ width: 1.5, color: '#994B5563' })
-      .position({ x: 124, y: 38 })
-      .onTouch((e: TouchEvent) => {
-        e.stopPropagation();
-        if (this.readOnly) return;
-        if (e.type === TouchType.Down) {
-          this.triggerHaptic();
-          if (this.vMouseDragLock) {
-            this.vMouseDragLock = false;
-            macshare.sendPointer(this.cursorX, this.cursorY, 0);
-            setTimeout(() => {
-              macshare.clickAtCursor(2);
-            }, 25);
-          } else {
-            macshare.clickAtCursor(2);
-          }
-        }
-      })
-
-      // 正下方滚轮圆钮（三条横纹图标，上下滑动即平滑滚轮）
-      Column({ space: 2.5 }) {
-        Column().width(10).height(2).borderRadius(1).backgroundColor('#374151')
-        Column().width(12).height(2).borderRadius(1).backgroundColor('#374151')
-        Column().width(10).height(2).borderRadius(1).backgroundColor('#374151')
-      }
-      .width(36)
-      .height(36)
-      .justifyContent(FlexAlign.Center)
-      .borderRadius(18)
-      .backgroundColor('#B8C4CDD5')
-      .border({ width: 1.5, color: '#994B5563' })
-      .position({ x: 66, y: 128 })
-      .onTouch((e: TouchEvent) => this.handleVMouseWheelTouch(e))
-    }
-    .width(168)
-    .height(168)
-    .position({ x: this.vMouseX, y: this.vMouseY })
-    .hitTestBehavior(HitTestMode.Transparent)
-  }
-
   private activeBottomInset(): number {
     const customKb = (this.connected && this.kbDockMode === 2) ? this.kbHeight : 0;
     return customKb + this.imeHeightVp;
@@ -3883,12 +3981,21 @@ struct Index {
 
                 // 主机信息
                 Column({ space: 3 }) {
-                  Text(item.alias ? item.alias : item.username)
-                    .fontSize(16)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor('#111827')
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Row({ space: 6 }) {
+                    Text(item.alias ? item.alias : item.username)
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#111827')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (this.onlineHosts[item.host.trim()]) {
+                      Column()
+                        .width(8)
+                        .height(8)
+                        .borderRadius(4)
+                        .backgroundColor('#10B981')
+                    }
+                  }
                   Text(`${item.useVirtualDisplay !== false ? '虚拟屏' : '物理屏'} · ${(item.codec || this.codec).toUpperCase()}`)
                     .fontSize(12)
                     .fontColor('#6B7280')
@@ -4041,12 +4148,21 @@ struct Index {
                 .backgroundColor('#0A59F7')
 
                 Column({ space: 3 }) {
-                  Text(item.alias ? item.alias : item.username)
-                    .fontSize(16)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor('#111827')
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Row({ space: 6 }) {
+                    Text(item.alias ? item.alias : item.username)
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#111827')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (this.onlineHosts[item.host.trim()]) {
+                      Column()
+                        .width(8)
+                        .height(8)
+                        .borderRadius(4)
+                        .backgroundColor('#10B981')
+                    }
+                  }
                   Text(`RDP ${item.username}@${item.host}:${item.port}`)
                     .fontSize(12)
                     .fontColor('#6B7280')
@@ -4502,7 +4618,7 @@ struct Index {
           Row({ space: 8 }) {
             TextInput({
               placeholder: this.formProtocol === 'screen'
-                ? 'Mac 局域网 IP（例如 192.168.10.120）'
+                ? 'Mac 局域网 IP（例如 192.168.1.100）'
                 : '主机 IP 或域名',
               text: this.formHost
             })
@@ -4867,15 +4983,31 @@ struct Index {
                   this.showKeyboardBar = this.kbDockMode > 0;
                 })
 
-              Button('隐藏')
+              Button('刷帧')
                 .fontSize(11)
                 .height(28)
                 .padding({ left: 6, right: 6 })
                 .backgroundColor('#374151')
+                .onClick(() => this.triggerFrameRefresh())
+
+              Button(this.autoHideTopBar ? '自动收✓' : '隐藏')
+                .fontSize(11)
+                .height(28)
+                .padding({ left: 6, right: 6 })
+                .backgroundColor(this.autoHideTopBar ? '#0284C7' : '#374151')
                 .onClick(() => {
                   this.showTopBar = false;
                   this.showPanel = false;
                 })
+                .gesture(
+                  LongPressGesture({ duration: 400 })
+                    .onAction(() => {
+                      this.autoHideTopBar = !this.autoHideTopBar;
+                      this.savePreferences();
+                      this.showToast(this.autoHideTopBar ? '已开启顶栏 5 秒自动折叠' : '已关闭顶栏自动折叠');
+                      if (this.autoHideTopBar) this.scheduleTopBarAutoHide();
+                    })
+                )
 
               Button('设置')
                 .fontSize(11)
@@ -4929,6 +5061,7 @@ struct Index {
             .fontColor('#E5E7EB')
             .onClick(() => {
               this.showTopBar = true;
+              this.scheduleTopBarAutoHide();
             })
         }
         .width('100%')
@@ -5001,26 +5134,66 @@ struct Index {
 
       // 向日葵风屏幕虚拟鼠标（可拖动、左键/滚轮/右键/拖选锁）
       if (this.connected && this.showVirtualMouse) {
-        this.VirtualMouseOverlay()
+        VirtualMouseOverlay({
+          vMouseX: this.vMouseX,
+          vMouseY: this.vMouseY,
+          vMouseDragLock: this.vMouseDragLock,
+          readOnly: this.readOnly,
+          onToggleDragLock: () => this.setVMouseDragLock(!this.vMouseDragLock),
+          onClose: () => {
+            if (this.vMouseDragLock) this.setVMouseDragLock(false);
+            this.showVirtualMouse = false;
+          },
+          onLeftTouch: (e: TouchEvent) => {
+            e.stopPropagation();
+            if (this.readOnly) return;
+            if (e.type === TouchType.Down) {
+              this.triggerHaptic();
+              macshare.sendPointer(this.cursorX, this.cursorY, 1);
+            } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
+              if (!this.vMouseDragLock) {
+                macshare.sendPointer(this.cursorX, this.cursorY, 0);
+              }
+            }
+          },
+          onBodyTouch: (e: TouchEvent) => this.handleVMouseBodyTouch(e),
+          onRightTouch: (e: TouchEvent) => {
+            e.stopPropagation();
+            if (this.readOnly) return;
+            if (e.type === TouchType.Down) {
+              this.triggerHaptic();
+              if (this.vMouseDragLock) {
+                this.vMouseDragLock = false;
+                macshare.sendPointer(this.cursorX, this.cursorY, 0);
+                setTimeout(() => {
+                  macshare.clickAtCursor(2);
+                }, 25);
+              } else {
+                macshare.clickAtCursor(2);
+              }
+            }
+          },
+          onWheelTouch: (e: TouchEvent) => this.handleVMouseWheelTouch(e)
+        })
       }
 
       // 浮动悬浮虚拟键盘（3 态：0=右边缘小巧半透明把手 / 1=底部精简实用悬浮胶囊 / 2=完整3模式全键盘）
       if (this.connected) {
         if (this.kbDockMode === 0) {
-          // 状态 0: 右边缘小巧低透明度贴边把手（不挡画面，触摸不穿透）
+          // 状态 0: 右边缘小巧高对比贴边把手（白底/黑底画面均一眼可见，触摸不穿透）
           Row() {
             Blank()
             Stack() {
               SymbolGlyph($r('sys.symbol.keyboard'))
-                .fontSize(15)
-                .fontColor(['#374151'])
+                .fontSize(16)
+                .fontColor(['#FFFFFF'])
             }
-            .width(28)
-            .height(34)
-            .borderRadius({ topLeft: 17, bottomLeft: 17, topRight: 0, bottomRight: 0 })
-            .backgroundColor('#78FFFFFF')
-            .border({ width: { left: 0.8, top: 0.8, bottom: 0.8, right: 0 }, color: '#24000000' })
-            .shadow({ radius: 6, color: '#1A000000', offsetX: -1, offsetY: 2 })
+            .width(32)
+            .height(38)
+            .borderRadius({ topLeft: 19, bottomLeft: 19, topRight: 0, bottomRight: 0 })
+            .backgroundColor('#CC1D4ED8')
+            .border({ width: { left: 1.2, top: 1.2, bottom: 1.2, right: 0 }, color: '#AA93C5FD' })
+            .shadow({ radius: 10, color: '#55000000', offsetX: -2, offsetY: 2 })
             .onTouch((e: TouchEvent) => { e.stopPropagation(); })
             .onClick(() => {
               this.triggerHaptic();
@@ -5175,15 +5348,15 @@ struct Index {
             }
 
             Scroll() {
-              Row({ space: 6 }) {
+              Row({ space: 7 }) {
               // 全键盘
               Stack() {
                 SymbolGlyph($r('sys.symbol.keyboard'))
-                  .fontSize(17)
-                  .fontColor(['#1F2937'])
+                  .fontSize(19)
+                  .fontColor(['#F8FAFC'])
               }
-              .width(36).height(36).borderRadius(18)
-              .backgroundColor('#F3F4F6')
+              .width(40).height(40).borderRadius(20)
+              .backgroundColor('#263348')
               .onClick(() => {
                 this.triggerHaptic();
                 this.cancelVoiceInput();
@@ -5195,11 +5368,11 @@ struct Index {
               // 快捷打字输入条（一键弹系统输入法打字发送）
               Stack() {
                 SymbolGlyph($r('sys.symbol.pencil_line'))
-                  .fontSize(17)
-                  .fontColor([this.showQuickTypeBar ? '#FFFFFF' : '#1F2937'])
+                  .fontSize(19)
+                  .fontColor(['#FFFFFF'])
               }
-              .width(36).height(36).borderRadius(18)
-              .backgroundColor(this.showQuickTypeBar ? '#0A59F7' : '#F3F4F6')
+              .width(40).height(40).borderRadius(20)
+              .backgroundColor(this.showQuickTypeBar ? '#0284C7' : '#263348')
               .onClick(() => {
                 this.triggerHaptic();
                 this.cancelVoiceInput();
@@ -5216,41 +5389,41 @@ struct Index {
               // 一键直接语音输入（无需弹键盘，说完自动发送）
               Stack() {
                 SymbolGlyph($r('sys.symbol.mic_fill'))
-                  .fontSize(17)
-                  .fontColor([this.voiceListening ? '#FFFFFF' : '#0A59F7'])
+                  .fontSize(19)
+                  .fontColor(['#FFFFFF'])
               }
-              .width(36).height(36).borderRadius(18)
-              .backgroundColor(this.voiceListening ? '#EF4444' : '#EFF6FF')
+              .width(40).height(40).borderRadius(20)
+              .backgroundColor(this.voiceListening ? '#EF4444' : '#2563EB')
               .onClick(() => this.toggleDirectVoiceInput())
 
               // 向上滚动（支持长按高速连续滚轮）
               Stack() {
                 SymbolGlyph($r('sys.symbol.chevron_up'))
-                  .fontSize(17)
-                  .fontColor(['#1F2937'])
+                  .fontSize(19)
+                  .fontColor(['#F8FAFC'])
               }
-              .width(36).height(36).borderRadius(18)
-              .backgroundColor('#F3F4F6')
+              .width(40).height(40).borderRadius(20)
+              .backgroundColor('#263348')
               .onTouch((e: TouchEvent) => this.handleRepeatableScrollTouch(e, 1))
 
               // 向下滚动（支持长按高速连续滚轮）
               Stack() {
                 SymbolGlyph($r('sys.symbol.chevron_down'))
-                  .fontSize(17)
-                  .fontColor(['#1F2937'])
+                  .fontSize(19)
+                  .fontColor(['#F8FAFC'])
               }
-              .width(36).height(36).borderRadius(18)
-              .backgroundColor('#F3F4F6')
+              .width(40).height(40).borderRadius(20)
+              .backgroundColor('#263348')
               .onTouch((e: TouchEvent) => this.handleRepeatableScrollTouch(e, -1))
 
               // 删除键（支持长按连发）
               Stack() {
                 SymbolGlyph($r('sys.symbol.delete_left_fill'))
-                  .fontSize(17)
-                  .fontColor(['#1F2937'])
+                  .fontSize(19)
+                  .fontColor(['#F8FAFC'])
               }
-              .width(36).height(36).borderRadius(18)
-              .backgroundColor('#F3F4F6')
+              .width(40).height(40).borderRadius(20)
+              .backgroundColor('#263348')
               .onTouch((e: TouchEvent) => {
                 e.stopPropagation();
                 this.handleRepeatableKeyTouch(e, 0xFF08);
@@ -5259,25 +5432,25 @@ struct Index {
               // 回车键
               Stack() {
                 SymbolGlyph($r('sys.symbol.arrow_down_left'))
-                  .fontSize(17)
-                  .fontColor(['#1F2937'])
+                  .fontSize(19)
+                  .fontColor(['#F8FAFC'])
               }
-              .width(36).height(36).borderRadius(18)
-              .backgroundColor('#F3F4F6')
+              .width(40).height(40).borderRadius(20)
+              .backgroundColor('#263348')
               .onClick(() => this.tapQuickKey({ label: '↵', keysym: 0xFF0D, mod: 0 }))
 
               // 鼠标右键
-              Row({ space: 2 }) {
+              Row({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.mouse'))
-                  .fontSize(15)
-                  .fontColor(['#1F2937'])
+                  .fontSize(16)
+                  .fontColor(['#F8FAFC'])
                 Text('右')
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#1F2937')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#F8FAFC')
               }
-              .height(36).padding({ left: 9, right: 9 }).borderRadius(18)
-              .backgroundColor('#F3F4F6')
+              .height(40).padding({ left: 11, right: 11 }).borderRadius(20)
+              .backgroundColor('#263348')
               .onClick(() => {
                 if (!this.readOnly) {
                   this.triggerHaptic();
@@ -5288,12 +5461,12 @@ struct Index {
               // 远端剪贴板粘贴快捷键（Mac ⌘V / Windows Ctrl+V）
               Row({ space: 3 }) {
                 Text(this.activeSessionKind === 'rdp' ? 'Ctrl+V' : '⌘V')
-                  .fontSize(12)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#047857')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
               }
-              .height(36).padding({ left: 10, right: 10 }).borderRadius(18)
-              .backgroundColor('#ECFDF5')
+              .height(40).padding({ left: 12, right: 12 }).borderRadius(20)
+              .backgroundColor('#059669')
               .onClick(() => {
                 if (!this.readOnly) {
                   this.triggerHaptic();
@@ -5303,9 +5476,9 @@ struct Index {
 
               // 粘贴手机剪贴板
               PasteButton({ text: PasteDescription.PASTE })
-                .height(34)
-                .fontSize(11)
-                .backgroundColor('#0A59F7')
+                .height(38)
+                .fontSize(12)
+                .backgroundColor('#2563EB')
                 .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
                   if (result === PasteButtonOnClickResult.SUCCESS) {
                     this.pushPhoneClipboardToMac();
@@ -5314,13 +5487,28 @@ struct Index {
                   }
                 })
 
+              // 常用快捷组合键（⌘S / ⌘Z / ⌘W / Alt+Tab / Win+D）
+              ForEach(this.customShortcuts, (sc: QuickKey) => {
+                Text(sc.label)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#E2E8F0')
+                  .height(38)
+                  .padding({ left: 10, right: 10 })
+                  .borderRadius(19)
+                  .backgroundColor('#1E293B')
+                  .border({ width: 0.8, color: '#475569' })
+                  .onClick(() => this.tapQuickKey(sc))
+              }, (sc: QuickKey) => `sc_${sc.label}`)
+
               // 收回右侧贴边小把手
               Stack() {
                 SymbolGlyph($r('sys.symbol.xmark'))
-                  .fontSize(14)
-                  .fontColor(['#6B7280'])
+                  .fontSize(15)
+                  .fontColor(['#CBD5E1'])
               }
-              .width(32).height(36).borderRadius(18)
+              .width(36).height(40).borderRadius(20)
+              .backgroundColor('#334155')
               .onClick(() => {
                 this.triggerHaptic();
                 this.cancelVoiceInput();
@@ -5329,15 +5517,15 @@ struct Index {
                 this.showKeyboardBar = false;
               })
               }
-              .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+              .padding({ left: 9, right: 9, top: 6, bottom: 6 })
             }
             .scrollable(ScrollDirection.Horizontal)
             .scrollBar(BarState.Off)
             .constraintSize({ maxWidth: '96%' })
-            .borderRadius(24)
-            .backgroundColor('#E8FFFFFF')
-            .border({ width: 0.8, color: '#20000000' })
-            .shadow({ radius: 16, color: '#26000000', offsetX: 0, offsetY: 4 })
+            .borderRadius(26)
+            .backgroundColor('#EA0F172A')
+            .border({ width: 1.5, color: '#993B82F6' })
+            .shadow({ radius: 22, color: '#7A000000', offsetX: 0, offsetY: 6 })
             .onTouch((e: TouchEvent) => { e.stopPropagation(); })
           }
           .width('100%')
@@ -5686,6 +5874,8 @@ struct Index {
           macFsEntries: this.macFsEntries,
           macFsBusy: this.macFsBusy,
           macFsError: this.macFsError,
+          macFsCertFp: this.macFsCertFp,
+          transferHistory: this.transferHistory,
           sftpConnected: this.sftpConnected,
           sftpBusy: this.sftpBusy,
           sftpStateText: this.sftpStateText,
@@ -5743,6 +5933,14 @@ struct Index {
               const nextDir = this.joinRemotePath(this.sftpPath || this.sftpHomePath || '.', entry.name);
               macshare.sftpListDir(nextDir);
             }
+          },
+          onRetrustCert: () => { this.retrustActiveLanCert(); },
+          onScanPairQr: () => { this.scanPairQrCode(); },
+          onPullLanClipboard: () => { this.pullLanClipboard(); },
+          onPushLanClipboard: () => { this.pushLanClipboard(); },
+          onClearHistory: () => {
+            this.transferHistory = [];
+            this.savePreferences();
           }
         })
       }

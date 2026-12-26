@@ -30,6 +30,28 @@ export interface MacCertPinResult {
   error: string;
 }
 
+export interface MacPairInfo {
+  host: string;
+  port: number;
+  token: string;
+  os: string;
+}
+
+export interface MacTransferRecord {
+  id: string;
+  direction: 'up' | 'down';
+  name: string;
+  size: number;
+  host: string;
+  ok: boolean;
+  ts: number;
+}
+
+interface StatResponse {
+  exists?: boolean;
+  size?: number;
+}
+
 interface PingResponse {
   ok?: boolean;
   fingerprint?: string;
@@ -149,24 +171,89 @@ export class MacFileClient {
     }
   }
 
-  static async ping(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<boolean> {
+  static parsePairUri(raw: string): MacPairInfo | null {
+    const s = raw.trim();
+    if (!s.startsWith('macdeck://pair?')) return null;
+    const query = s.substring('macdeck://pair?'.length);
+    let host = '';
+    let port = MAC_FILE_SERVER_PORT;
+    let token = '';
+    let os = '';
+    const parts = query.split('&');
+    for (let i = 0; i < parts.length; i++) {
+      const eq = parts[i].indexOf('=');
+      if (eq <= 0) continue;
+      const k = decodeURIComponent(parts[i].substring(0, eq));
+      const v = decodeURIComponent(parts[i].substring(eq + 1));
+      if (k === 'host') host = v.trim();
+      else if (k === 'port') {
+        const p = parseInt(v, 10);
+        if (!isNaN(p) && p > 0 && p <= 65535) port = p;
+      } else if (k === 'token') token = v.trim();
+      else if (k === 'os') os = v.trim();
+    }
+    if (!host || !token) return null;
+    return { host, port, token, os };
+  }
+
+  static async retrustCert(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<MacCertPinResult> {
+    MacFileClient.clearPinnedCert(host);
+    return await MacFileClient.fetchAndPinCert(host, port);
+  }
+
+  static async pingInfo(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<MacCertPinResult> {
     const req = http.createHttp();
     try {
       const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
-        connectTimeout: 1500,
-        readTimeout: 1500,
+        connectTimeout: 1200,
+        readTimeout: 1200,
         expectDataType: http.HttpDataType.STRING
       };
       MacFileClient.applyTlsOptions(host, opts, true);
       const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/ping`, opts);
       if (res.responseCode === 200 && typeof res.result === 'string') {
         const parsed = JSON.parse(res.result) as PingResponse;
-        return parsed.ok === true;
+        if (parsed.ok === true) {
+          return { ok: true, fingerprint: parsed.fingerprint ? parsed.fingerprint : '', error: '' };
+        }
       }
-      return false;
+      return { ok: false, fingerprint: '', error: '' };
     } catch (_e) {
-      return false;
+      return { ok: false, fingerprint: '', error: '' };
+    } finally {
+      req.destroy();
+    }
+  }
+
+  static async ping(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<boolean> {
+    const info = await MacFileClient.pingInfo(host, port);
+    return info.ok;
+  }
+
+  static async statFile(host: string, token: string, relPath: string,
+                        port: number = MAC_FILE_SERVER_PORT): Promise<number> {
+    const req = http.createHttp();
+    try {
+      const url = `${MacFileClient.baseUrl(host, port)}/api/stat?path=${encodeURIComponent(relPath)}`;
+      const opts: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        header: { 'X-MacDeck-Token': token },
+        connectTimeout: 3000,
+        readTimeout: 4000,
+        expectDataType: http.HttpDataType.STRING
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(url, opts);
+      if (res.responseCode === 200 && typeof res.result === 'string') {
+        const parsed = JSON.parse(res.result) as StatResponse;
+        if (parsed.exists && typeof parsed.size === 'number' && parsed.size > 0) {
+          return parsed.size;
+        }
+      }
+      return 0;
+    } catch (_e) {
+      return 0;
     } finally {
       req.destroy();
     }
@@ -241,6 +328,13 @@ export class MacFileClient {
       }
 
       let offset = 0;
+      if (totalSize > UPLOAD_CHUNK_BYTES) {
+        const existing = await MacFileClient.statFile(host, token, relPath, port);
+        if (existing > 0 && existing < totalSize) {
+          offset = existing;
+          if (onProgress) onProgress(offset, totalSize);
+        }
+      }
       const chunkBuf = new ArrayBuffer(Math.min(UPLOAD_CHUNK_BYTES, totalSize));
       while (offset < totalSize) {
         const toRead = Math.min(chunkBuf.byteLength, totalSize - offset);
@@ -477,6 +571,35 @@ export class MacFileClient {
       return '';
     } catch (_e) {
       return '';
+    } finally {
+      req.destroy();
+    }
+  }
+
+  static async setClipboardText(host: string, token: string, text: string,
+                                port: number = MAC_FILE_SERVER_PORT): Promise<boolean> {
+    if (!host.trim() || !token.trim() || !text) return false;
+    if (!MacFileClient.hasPinnedCert(host)) {
+      await MacFileClient.fetchAndPinCert(host, port);
+    }
+    const req = http.createHttp();
+    try {
+      const opts: http.HttpRequestOptions = {
+        method: http.RequestMethod.POST,
+        header: {
+          'X-MacDeck-Token': token,
+          'Content-Type': 'application/json; charset=utf-8'
+        },
+        extraData: JSON.stringify({ text: text }),
+        connectTimeout: 2500,
+        readTimeout: 4000,
+        expectDataType: http.HttpDataType.STRING
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/clipboard`, opts);
+      return res.responseCode === 200;
+    } catch (_e) {
+      return false;
     } finally {
       req.destroy();
     }

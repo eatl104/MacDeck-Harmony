@@ -58,7 +58,7 @@ export default class EntryAbility extends UIAbility {
         try {
           win.setWindowKeepScreenOn(true);
           win.setWindowLayoutFullScreen(true);
-          win.setWindowSystemBarEnable([]);
+          win.setWindowSystemBarEnable(['status', 'navigation']);
         } catch (_e) {
           // Ignore if unsupported
         }

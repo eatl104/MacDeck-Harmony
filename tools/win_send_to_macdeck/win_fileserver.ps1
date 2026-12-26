@@ -94,10 +94,12 @@ if ($needSave -or -not (Test-Path -LiteralPath $ConfigPath)) {
 
 if ($ShowToken) {
     $lanIp = Get-PrimaryLanIp
+    $pairUri = "macdeck://pair?host=${lanIp}&port=$($cfg.port)&token=$($cfg.token)&os=win"
     Write-Host "MacDeck Windows 安全文件服务" -ForegroundColor Cyan
     Write-Host "  地址: https://${lanIp}:$($cfg.port)"
     Write-Host "  目录: $($cfg.root)"
     Write-Host "  Token: $($cfg.token)" -ForegroundColor Green
+    Write-Host "  配对码: $pairUri" -ForegroundColor Yellow
     exit 0
 }
 
@@ -187,6 +189,9 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using System.Drawing;
+using System.Drawing.Imaging;
 
 public class MacDeckWinServer
 {
@@ -466,6 +471,71 @@ public class MacDeckWinServer
 
                     if (!CheckAuth(ipStr, headers, ssl)) return;
 
+                    if (method == "GET" && path == "/api/stat")
+                    {
+                        string rel = qs.ContainsKey("path") ? qs["path"] : "";
+                        string target = SafeResolve(rel);
+                        if (target == null || !File.Exists(target))
+                        {
+                            SendJson(ssl, 200, new { ok = true, exists = false, size = 0L });
+                            return;
+                        }
+                        SendJson(ssl, 200, new { ok = true, exists = true, size = new FileInfo(target).Length });
+                        return;
+                    }
+
+                    if (method == "GET" && path == "/api/clipboard")
+                    {
+                        string kind = qs.ContainsKey("type") ? qs["type"] : "text";
+                        if (kind == "image")
+                        {
+                            byte[] pngBytes = null;
+                            var t = new Thread(() =>
+                            {
+                                try
+                                {
+                                    if (Clipboard.ContainsImage())
+                                    {
+                                        using (Image img = Clipboard.GetImage())
+                                        using (var ms = new MemoryStream())
+                                        {
+                                            img.Save(ms, ImageFormat.Png);
+                                            pngBytes = ms.ToArray();
+                                        }
+                                    }
+                                }
+                                catch {}
+                            });
+                            t.SetApartmentState(ApartmentState.STA);
+                            t.Start();
+                            t.Join(2500);
+                            if (pngBytes != null && pngBytes.Length > 0)
+                            {
+                                SendResponse(ssl, 200, "OK", "image/png", pngBytes);
+                                return;
+                            }
+                            SendJson(ssl, 404, new { ok = false, error = "Windows 剪贴板当前没有图片" });
+                            return;
+                        }
+                        else
+                        {
+                            string clipText = "";
+                            var t = new Thread(() =>
+                            {
+                                try
+                                {
+                                    if (Clipboard.ContainsText()) clipText = Clipboard.GetText() ?? "";
+                                }
+                                catch {}
+                            });
+                            t.SetApartmentState(ApartmentState.STA);
+                            t.Start();
+                            t.Join(2000);
+                            SendJson(ssl, 200, new { ok = true, text = clipText });
+                            return;
+                        }
+                    }
+
                     if (method == "GET" && path == "/api/inbox")
                     {
                         var items = ReadInboxPruned();
@@ -584,7 +654,7 @@ public class MacDeckWinServer
                         return;
                     }
 
-                    if (method == "POST" && (path == "/api/inbox/ack" || path == "/api/mkdir"))
+                    if (method == "POST" && (path == "/api/inbox/ack" || path == "/api/mkdir" || path == "/api/clipboard"))
                     {
                         if (contentLength > 1024 * 1024) { SendJson(ssl, 413, new { ok = false, error = "Body too large" }); return; }
                         byte[] bodyBytes = new byte[contentLength];
@@ -636,6 +706,22 @@ public class MacDeckWinServer
                             SendJson(ssl, 200, new { ok = true });
                             return;
                         }
+                        else if (path == "/api/clipboard")
+                        {
+                            string txt = payload.ContainsKey("text") ? Convert.ToString(payload["text"]) : "";
+                            if (!string.IsNullOrEmpty(txt))
+                            {
+                                var t = new Thread(() =>
+                                {
+                                    try { Clipboard.SetText(txt); } catch {}
+                                });
+                                t.SetApartmentState(ApartmentState.STA);
+                                t.Start();
+                                t.Join(2000);
+                            }
+                            SendJson(ssl, 200, new { ok = true });
+                            return;
+                        }
                         else
                         {
                             string rel = qs.ContainsKey("path") ? qs["path"] : (payload.ContainsKey("path") ? Convert.ToString(payload["path"]) : "");
@@ -656,7 +742,7 @@ public class MacDeckWinServer
 }
 "@
 
-Add-Type -TypeDefinition $csharp -ReferencedAssemblies @("System.Web.Extensions")
+Add-Type -TypeDefinition $csharp -ReferencedAssemblies @("System.Web.Extensions", "System.Windows.Forms", "System.Drawing")
 
 $pemText = [System.IO.File]::ReadAllText($CertPemPath, (New-Object System.Text.UTF8Encoding($false)))
 $srv = New-Object MacDeckWinServer([int]$cfg.port, [string]$cfg.root, [string]$cfg.token, [string]$InboxJsonPath, [string]$pemText, $tlsCert)

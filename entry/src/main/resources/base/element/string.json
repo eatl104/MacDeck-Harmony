@@ -15,6 +15,42 @@
     {
       "name": "mic_reason",
       "value": "用于远程桌面语音直接输入文字"
+    },
+    {
+      "name": "nav_hosts",
+      "value": "远程主机"
+    },
+    {
+      "name": "nav_settings",
+      "value": "设置"
+    },
+    {
+      "name": "btn_connect",
+      "value": "连接"
+    },
+    {
+      "name": "btn_disconnect",
+      "value": "断开"
+    },
+    {
+      "name": "btn_files",
+      "value": "文件"
+    },
+    {
+      "name": "btn_keyboard",
+      "value": "键盘"
+    },
+    {
+      "name": "btn_refresh_frame",
+      "value": "刷帧"
+    },
+    {
+      "name": "status_online",
+      "value": "在线"
+    },
+    {
+      "name": "cert_retrust",
+      "value": "重新信任服务器证书"
     }
   ]
 }

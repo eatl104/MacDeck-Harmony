@@ -1,5 +1,6 @@
 import { SftpEntry } from 'libmacshare.so';
 import { formatBytes } from '../model/RemoteTypes';
+import { MacTransferRecord } from '../utils/MacFileClient';
 
 @Component
 export struct FileTransferSheet {
@@ -22,6 +23,9 @@ export struct FileTransferSheet {
   @Prop macFsEntries: SftpEntry[] = [];
   @Prop macFsBusy: boolean = false;
   @Prop macFsError: string = '';
+  @Prop macFsCertFp: string = '';
+  @Prop transferHistory: MacTransferRecord[] = [];
+  @State showHistory: boolean = false;
 
   // SFTP
   @Prop sftpConnected: boolean = false;
@@ -63,6 +67,11 @@ export struct FileTransferSheet {
   onPickAndDownloadSftp: (entry: SftpEntry) => void = () => {};
   onSftpRemove: (entry: SftpEntry) => void = () => {};
   onSftpEnterDir: (entry: SftpEntry) => void = () => {};
+  onRetrustCert: () => void = () => {};
+  onScanPairQr: () => void = () => {};
+  onPullLanClipboard: () => void = () => {};
+  onPushLanClipboard: () => void = () => {};
+  onClearHistory: () => void = () => {};
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
@@ -323,50 +332,133 @@ export struct FileTransferSheet {
               if (this.macFsError) {
                 Text(this.macFsError).fontSize(11).fontColor('#FCA5A5').width('100%')
               }
+              if (this.macFsCertFp) {
+                Text(`证书指纹: ${this.macFsCertFp.substring(0, 29)}...`)
+                  .fontSize(10).fontColor('#93C5FD').width('100%')
+              }
               Row({ space: 6 }) {
-                TextInput({ placeholder: '粘贴 32 位 Token', text: this.macFsToken })
+                TextInput({ placeholder: '粘贴 Token 或 macdeck://pair?...', text: this.macFsToken })
                   .height(36).fontSize(13).fontColor('#FFFFFF').placeholderColor('#9CA3AF')
                   .backgroundColor('#26FFFFFF').borderRadius(10).layoutWeight(1)
                   .onChange((v: string) => { this.macFsToken = v; })
                   .onSubmit(() => this.onLoadMacFsDir(''))
+                Button('扫码')
+                  .fontSize(12).height(36).padding({ left: 10, right: 10 }).borderRadius(10)
+                  .backgroundColor('#2563EB').fontColor('#FFFFFF')
+                  .onClick(() => this.onScanPairQr())
                 Button('连接')
-                  .fontSize(12).height(36).padding({ left: 14, right: 14 }).borderRadius(10)
+                  .fontSize(12).height(36).padding({ left: 12, right: 12 }).borderRadius(10)
                   .backgroundColor('#10B981').fontColor('#FFFFFF')
                   .onClick(() => this.onLoadMacFsDir(''))
               }
               .width('100%')
+              if (this.macFsError && this.macFsError.indexOf('证书') >= 0) {
+                Button('重新信任服务器证书')
+                  .fontSize(11).height(30).width('100%').borderRadius(10)
+                  .backgroundColor('#D97706').fontColor('#FFFFFF')
+                  .onClick(() => this.onRetrustCert())
+              }
             }
             .width('100%')
             .padding(12)
             .borderRadius(12)
             .backgroundColor('#18FFFFFF')
           } else {
-            Row({ space: 6 }) {
-              Button('上级')
-                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                .backgroundColor('#374151').fontColor('#E5E7EB')
-                .enabled(!this.macFsBusy && this.macFsPath.length > 0)
-                .onClick(() => {
-                  const idx = this.macFsPath.lastIndexOf('/');
-                  this.onLoadMacFsDir(idx > 0 ? this.macFsPath.substring(0, idx) : '');
-                })
-              Button('根目录')
-                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                .backgroundColor('#374151').fontColor('#E5E7EB')
-                .enabled(!this.macFsBusy)
-                .onClick(() => this.onLoadMacFsDir(''))
-              Button('收件箱')
-                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                .backgroundColor('#0F766E').fontColor('#FFFFFF')
-                .enabled(!this.macFsBusy)
-                .onClick(() => this.onLoadMacFsDir('_inbox'))
-              Button('+ 文件夹')
-                .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                .backgroundColor(this.showNewFolderInput ? '#2563EB' : '#374151').fontColor('#FFFFFF')
-                .enabled(!this.macFsBusy)
-                .onClick(() => { this.showNewFolderInput = !this.showNewFolderInput; })
+            Scroll() {
+              Row({ space: 6 }) {
+                Button('上级')
+                  .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                  .backgroundColor('#374151').fontColor('#E5E7EB')
+                  .enabled(!this.macFsBusy && this.macFsPath.length > 0)
+                  .onClick(() => {
+                    const idx = this.macFsPath.lastIndexOf('/');
+                    this.onLoadMacFsDir(idx > 0 ? this.macFsPath.substring(0, idx) : '');
+                  })
+                Button('根目录')
+                  .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                  .backgroundColor('#374151').fontColor('#E5E7EB')
+                  .enabled(!this.macFsBusy)
+                  .onClick(() => this.onLoadMacFsDir(''))
+                Button('收件箱')
+                  .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                  .backgroundColor('#0F766E').fontColor('#FFFFFF')
+                  .enabled(!this.macFsBusy)
+                  .onClick(() => this.onLoadMacFsDir('_inbox'))
+                Button('+ 文件夹')
+                  .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                  .backgroundColor(this.showNewFolderInput ? '#2563EB' : '#374151').fontColor('#FFFFFF')
+                  .enabled(!this.macFsBusy)
+                  .onClick(() => { this.showNewFolderInput = !this.showNewFolderInput; })
+                Button('读剪贴板')
+                  .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                  .backgroundColor('#1D4ED8').fontColor('#FFFFFF')
+                  .onClick(() => this.onPullLanClipboard())
+                Button('发剪贴板')
+                  .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                  .backgroundColor('#047857').fontColor('#FFFFFF')
+                  .onClick(() => this.onPushLanClipboard())
+                Button(this.showHistory ? '返回目录' : `历史(${this.transferHistory.length})`)
+                  .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
+                  .backgroundColor(this.showHistory ? '#7C3AED' : '#374151').fontColor('#FFFFFF')
+                  .onClick(() => { this.showHistory = !this.showHistory; })
+              }
             }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
             .width('100%')
+
+            if (this.macFsCertFp) {
+              Row({ space: 6 }) {
+                Text(`TLS 已固定: ${this.macFsCertFp.substring(0, 23)}...`)
+                  .fontSize(10).fontColor('#6EE7B7').layoutWeight(1)
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text('重信证书')
+                  .fontSize(10).fontColor('#FCD34D')
+                  .onClick(() => this.onRetrustCert())
+              }
+              .width('100%')
+            }
+
+            if (this.showHistory) {
+              Row() {
+                Text('最近传输记录')
+                  .fontSize(12).fontWeight(FontWeight.Medium).fontColor('#E5E7EB').layoutWeight(1)
+                if (this.transferHistory.length > 0) {
+                  Text('清空')
+                    .fontSize(11).fontColor('#FCA5A5')
+                    .onClick(() => this.onClearHistory())
+                }
+              }
+              .width('100%')
+
+              if (this.transferHistory.length === 0) {
+                Column() {
+                  Text('暂无传输记录').fontSize(12).fontColor('#9CA3AF')
+                }
+                .width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+              } else {
+                List({ space: 6 }) {
+                  ForEach(this.transferHistory, (rec: MacTransferRecord) => {
+                    ListItem() {
+                      Row({ space: 8 }) {
+                        Text(rec.direction === 'up' ? '↑ 上传' : '↓ 下载')
+                          .fontSize(11).fontWeight(FontWeight.Bold)
+                          .fontColor(rec.direction === 'up' ? '#93C5FD' : '#6EE7B7')
+                        Column({ space: 2 }) {
+                          Text(rec.name)
+                            .fontSize(12).fontColor('#F9FAFB').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(`${rec.host} · ${formatBytes(rec.size)} · ${rec.ok ? '成功' : '失败'}`)
+                            .fontSize(10).fontColor(rec.ok ? '#9CA3AF' : '#FCA5A5')
+                        }
+                        .alignItems(HorizontalAlign.Start).layoutWeight(1)
+                      }
+                      .width('100%').padding(8).borderRadius(10).backgroundColor('#14FFFFFF')
+                    }
+                  }, (rec: MacTransferRecord) => rec.id)
+                }
+                .width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+              }
+            } else {
 
             Text(`~/MacDeckShare${this.macFsPath ? '/' + this.macFsPath : ''}`)
               .fontSize(11).fontColor('#93C5FD').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -389,7 +481,16 @@ export struct FileTransferSheet {
             }
 
             if (this.macFsError) {
-              Text(this.macFsError).fontSize(12).fontColor('#FCA5A5').width('100%')
+              Column({ space: 6 }) {
+                Text(this.macFsError).fontSize(12).fontColor('#FCA5A5').width('100%')
+                if (this.macFsError.indexOf('证书') >= 0) {
+                  Button('重新信任服务器证书')
+                    .fontSize(11).height(28).borderRadius(10)
+                    .backgroundColor('#D97706').fontColor('#FFFFFF')
+                    .onClick(() => this.onRetrustCert())
+                }
+              }
+              .width('100%')
             }
 
             List({ space: 6 }) {
@@ -440,6 +541,7 @@ export struct FileTransferSheet {
             .width('100%')
             .layoutWeight(1)
             .scrollBar(BarState.Auto)
+            }
           }
         } else {
           // Mac 0x1F clipboard image card (zero-config, no Remote Login needed)
