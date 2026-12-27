@@ -47,15 +47,13 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 Start-Sleep -Milliseconds 300
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dstSrv -EnsureOnly
-Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", $dstSrv) -WindowStyle Hidden
-
 Write-Host ""
 Write-Host "[完成] 已安装「$menuTitle」右键菜单 + 局域网待发队列服务！" -ForegroundColor Green
 Write-Host "  - 已连接 RDP 时：右键 -> 「$menuTitle」 直接走共享盘秒传"
 Write-Host "  - 未连接 RDP 时：右键 -> 「$menuTitle」 自动入队，打开手机 MacDeck 即自动弹出接收"
 Write-Host ""
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dstSrv -ShowToken
+Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", $dstSrv) -WindowStyle Hidden
 Write-Host ""
 Write-Host "[首次配对] 在手机 MacDeck 首页点击该 Windows 主机卡片右侧的「文件夹」图标，粘贴上面的 Token 即可完成一次性配对。" -ForegroundColor Yellow
 Write-Host "  (若 Windows 防火墙弹窗，请勾选「专用网络」并点击「允许访问」)"

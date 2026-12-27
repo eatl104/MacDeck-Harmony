@@ -140,11 +140,23 @@ function Ensure-TlsCert {
             -TextExtension @($sanStr, "2.5.29.19={text}CA=true", "2.5.29.37={text}1.3.6.1.5.5.7.3.1")
     }
 
-    # Export PEM for TOFU pinning
+    # Export PEM for TOFU pinning (skip rewrite if identical to avoid concurrent lock)
     $rawDer = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
     $b64 = [Convert]::ToBase64String($rawDer, [Base64FormattingOptions]::InsertLineBreaks)
     $pem = "-----BEGIN CERTIFICATE-----`n$b64`n-----END CERTIFICATE-----`n"
-    [System.IO.File]::WriteAllText($CertPemPath, $pem, (New-Object System.Text.UTF8Encoding($false)))
+    $existingPem = ""
+    if (Test-Path -LiteralPath $CertPemPath) {
+        try { $existingPem = [System.IO.File]::ReadAllText($CertPemPath, (New-Object System.Text.UTF8Encoding($false))) } catch {}
+    }
+    if ($existingPem -ne $pem) {
+        $tmpPem = "$CertPemPath.$PID.tmp"
+        [System.IO.File]::WriteAllText($tmpPem, $pem, (New-Object System.Text.UTF8Encoding($false)))
+        try {
+            Move-Item -LiteralPath $tmpPem -Destination $CertPemPath -Force
+        } catch {
+            Remove-Item -LiteralPath $tmpPem -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     return $cert
 }
