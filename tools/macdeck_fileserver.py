@@ -373,12 +373,17 @@ def make_handler(cfg):
                 rel = qs.get("path", [""])[0]
                 target = safe_resolve(root_real, rel)
                 if not target or not os.path.isfile(target):
-                    self._send_json(200, {"ok": True, "exists": False, "size": 0})
+                    self._send_json(200, {"ok": True, "exists": False, "size": 0, "headHex": ""})
                     return
                 try:
-                    self._send_json(200, {"ok": True, "exists": True, "size": os.path.getsize(target)})
+                    sz = os.path.getsize(target)
+                    head_hex = ""
+                    if sz > 0:
+                        with open(target, "rb") as hf:
+                            head_hex = hf.read(64).hex()
+                    self._send_json(200, {"ok": True, "exists": True, "size": sz, "headHex": head_hex})
                 except OSError:
-                    self._send_json(200, {"ok": True, "exists": False, "size": 0})
+                    self._send_json(200, {"ok": True, "exists": False, "size": 0, "headHex": ""})
                 return
 
             if parsed.path == "/api/clipboard":
@@ -558,15 +563,23 @@ def make_handler(cfg):
 
             if parsed.path == "/api/clipboard":
                 clen = int(self.headers.get("Content-Length", "0") or "0")
-                if clen > 0 and clen <= 1024 * 1024:
-                    raw = self.rfile.read(clen)
-                    try:
-                        payload = json.loads(raw.decode("utf-8", errors="replace"))
-                        txt = payload.get("text", "")
-                        if isinstance(txt, str) and txt:
-                            subprocess.run(["pbcopy"], input=txt.encode("utf-8"), timeout=3)
-                    except Exception:
-                        pass
+                if clen <= 0 or clen > 1024 * 1024:
+                    self._send_json(400, {"ok": False, "error": "无效的剪贴板内容"})
+                    return
+                raw = self.rfile.read(clen)
+                try:
+                    payload = json.loads(raw.decode("utf-8", errors="replace"))
+                    txt = payload.get("text", "")
+                    if not isinstance(txt, str) or not txt:
+                        self._send_json(400, {"ok": False, "error": "剪贴板文本为空"})
+                        return
+                    r = subprocess.run(["pbcopy"], input=txt.encode("utf-8"), timeout=3)
+                    if r.returncode != 0:
+                        self._send_json(500, {"ok": False, "error": "pbcopy 写入失败"})
+                        return
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                    return
                 self._send_json(200, {"ok": True})
                 return
 

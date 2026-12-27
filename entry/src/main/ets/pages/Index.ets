@@ -64,13 +64,8 @@ struct Index {
   @State @Watch('onSessionModeChanged') connected: boolean = false;
   @State autoHideTopBar: boolean = false;
   @State onlineHosts: Record<string, boolean> = {};
-  @State customShortcuts: QuickKey[] = [
-    { label: '⌘S', keysym: 0x0073, mod: 1 },
-    { label: '⌘Z', keysym: 0x007A, mod: 1 },
-    { label: '⌘W', keysym: 0x0077, mod: 1 },
-    { label: 'Alt+Tab', keysym: 0xFF09, mod: 2 },
-    { label: 'Win+D', keysym: 0x0064, mod: 1 },
-  ];
+  private lastProbeMs: number = 0;
+  private probingHosts: Set<string> = new Set<string>();
   private topBarAutoHideTimer: number = -1;
   @State showPanel: boolean = false; // 会话中弹出设置弹窗
   @State homeTab: number = 0; // 0=远程主机首页, 1=设置页
@@ -123,6 +118,8 @@ struct Index {
   @State macFsBusy: boolean = false;
   @State macFsError: string = '';
   @State macFsCertFp: string = '';
+  @State pendingRetrustFp: string = '';
+  private pendingRetrustPem: string = '';
   @State transferHistory: MacTransferRecord[] = [];
   @State pendingInboxItems: MacInboxItem[] = [];
   @State rdpInboxItems: SftpEntry[] = [];
@@ -365,7 +362,29 @@ struct Index {
     }, 5000);
   }
 
-  private probeHomeHostsOnline(): void {
+  private activeCapsuleShortcuts(): QuickKey[] {
+    if (this.activeSessionKind === 'rdp') {
+      return [
+        { label: 'Ctrl+S', keysym: 0x0073, mod: 1 },
+        { label: 'Ctrl+Z', keysym: 0x007A, mod: 1 },
+        { label: 'Ctrl+W', keysym: 0x0077, mod: 1 },
+        { label: 'Alt+Tab', keysym: 0xFF09, mod: 2 },
+        { label: 'Ctrl+C', keysym: 0x0063, mod: 1 },
+      ];
+    }
+    return [
+      { label: '⌘S', keysym: 0x0073, mod: 1 },
+      { label: '⌘Z', keysym: 0x007A, mod: 1 },
+      { label: '⌘W', keysym: 0x0077, mod: 1 },
+      { label: '⌘Tab', keysym: 0xFF09, mod: 1 },
+      { label: '⌘C', keysym: 0x0063, mod: 1 },
+    ];
+  }
+
+  private probeHomeHostsOnline(force: boolean = false): void {
+    const now = Date.now();
+    if (!force && (now - this.lastProbeMs) < 10000) return;
+    this.lastProbeMs = now;
     const ips: string[] = [];
     for (let i = 0; i < this.recentHosts.length; i++) {
       const ip = this.recentHosts[i].host.trim();
@@ -377,7 +396,10 @@ struct Index {
     }
     for (let i = 0; i < ips.length; i++) {
       const targetIp = ips[i];
+      if (this.probingHosts.has(targetIp)) continue;
+      this.probingHosts.add(targetIp);
       MacFileClient.pingInfo(targetIp).then((info: MacCertPinResult) => {
+        this.probingHosts.delete(targetIp);
         if (this.onlineHosts[targetIp] !== info.ok) {
           const next: Record<string, boolean> = {};
           const keys = Object.keys(this.onlineHosts);
@@ -410,35 +432,95 @@ struct Index {
     this.triggerHaptic();
     if (!this.connected) return;
     if (this.fps === 0) {
-      if (this.activeSessionKind === 'rdp' && this.lastRdpProfile) {
-        this.showToast('画面无帧率，正在快速重连 RDP...');
-        this.doRdpConnect(this.lastRdpProfile, this.lastRdpPassword, true);
-      } else if (this.host.trim() && this.username.trim()) {
-        this.showToast('画面无帧率，正在快速重连 Mac...');
-        this.doConnect(true);
+      const wasRdp = this.activeSessionKind === 'rdp';
+      const rdpProf = this.lastRdpProfile;
+      const rdpPass = this.lastRdpPassword;
+      const canMac = !wasRdp && !!this.host.trim() && !!this.username.trim();
+      if ((wasRdp && rdpProf) || canMac) {
+        this.showToast(wasRdp ? '画面无帧率，正在重置并重连 RDP...' : '画面无帧率，正在重置并重连 Mac...');
+        this.stopPolling();
+        macshare.disconnect();
+        this.connected = false;
+        setTimeout(() => {
+          if (wasRdp && rdpProf) {
+            this.doRdpConnect(rdpProf, rdpPass, true);
+          } else if (canMac) {
+            this.doConnect(true);
+          }
+        }, 150);
+        return;
       }
-      return;
     }
     macshare.sendPointer(this.cursorX, this.cursorY, 0);
     this.showToast('已请求刷新画面');
   }
 
+  private async applyPairUriIfPresent(raw: string): Promise<boolean> {
+    const parsed = MacFileClient.parsePairUri(raw);
+    if (!parsed) return false;
+    this.macFsTargetHost = parsed.host;
+    this.macFsToken = parsed.token;
+    this.macFsCertFp = '';
+    this.pendingRetrustFp = '';
+    this.pendingRetrustPem = '';
+    this.macFsPath = '';
+    this.macFsEntries = [];
+    this.macFsOnline = false;
+    this.macFsError = '';
+    MacFileClient.setHostPort(parsed.host, parsed.port);
+    this.savePreferences();
+    this.sftpHostLabel = `${parsed.os === 'win' ? 'Windows' : 'Mac'} 安全文件服务 (https://${parsed.host}:${parsed.port})`;
+    if (parsed.fp) {
+      this.macFsBusy = true;
+      const pin = await MacFileClient.fetchAndPinCert(parsed.host, parsed.port, parsed.fp);
+      this.macFsBusy = false;
+      if (!pin.ok) {
+        this.macFsError = pin.error || '证书指纹校验失败';
+        this.showToast(this.macFsError, 3500);
+        return true;
+      }
+      this.macFsCertFp = pin.fingerprint;
+    }
+    return true;
+  }
+
   private async retrustActiveLanCert(): Promise<void> {
+    await this.applyPairUriIfPresent(this.macFsToken);
     const h = this.getActiveFsHost();
     if (!h) return;
     this.macFsBusy = true;
-    const res = await MacFileClient.retrustCert(h);
+    const peek = await MacFileClient.peekServerCert(h);
     this.macFsBusy = false;
-    if (res.ok) {
-      this.macFsCertFp = res.fingerprint;
-      this.macFsError = '';
-      this.showToast('已更新并信任新证书');
-      if (this.macFsToken.trim()) {
-        await this.loadMacFsDir(this.macFsPath);
-      }
+    if (peek.ok && peek.pem) {
+      this.pendingRetrustFp = peek.fingerprint || '(未知指纹)';
+      this.pendingRetrustPem = peek.pem;
     } else {
-      this.showToast(res.error || '获取证书失败');
+      this.showToast(peek.error || '获取服务器证书失败');
     }
+  }
+
+  private async confirmRetrustLanCert(): Promise<void> {
+    const h = this.getActiveFsHost();
+    if (!h || !this.pendingRetrustPem) return;
+    const ok = MacFileClient.commitPinnedCert(h, this.pendingRetrustPem);
+    const newFp = this.pendingRetrustFp;
+    this.pendingRetrustFp = '';
+    this.pendingRetrustPem = '';
+    if (!ok) {
+      this.showToast('保存新证书失败');
+      return;
+    }
+    this.macFsCertFp = newFp;
+    this.macFsError = '';
+    this.showToast('已确认并信任新证书');
+    if (this.macFsToken.trim()) {
+      await this.loadMacFsDir(this.macFsPath);
+    }
+  }
+
+  private cancelRetrustLanCert(): void {
+    this.pendingRetrustFp = '';
+    this.pendingRetrustPem = '';
   }
 
   private async scanPairQrCode(): Promise<void> {
@@ -453,13 +535,12 @@ struct Index {
       const result: scanBarcode.ScanResult = await scanBarcode.startScanForResult(ctx, options);
       const raw = result && result.originalValue ? result.originalValue.trim() : '';
       if (!raw) return;
-      const parsed = MacFileClient.parsePairUri(raw);
-      if (parsed) {
-        this.macFsTargetHost = parsed.host;
-        this.macFsToken = parsed.token;
-        this.sftpHostLabel = `${parsed.os === 'win' ? 'Windows' : 'Mac'} 安全文件服务 (https://${parsed.host}:${parsed.port})`;
-        this.showToast(`扫码成功: ${parsed.host}`);
-        await this.loadMacFsDir('');
+      const wasPair = await this.applyPairUriIfPresent(raw);
+      if (wasPair) {
+        if (!this.macFsError) {
+          this.showToast(`扫码成功: ${this.macFsTargetHost}`);
+          await this.loadMacFsDir('');
+        }
       } else {
         this.macFsToken = raw;
         await this.loadMacFsDir('');
@@ -470,6 +551,8 @@ struct Index {
   }
 
   private async pullLanClipboard(): Promise<void> {
+    await this.applyPairUriIfPresent(this.macFsToken);
+    if (this.macFsError) return;
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
@@ -489,6 +572,8 @@ struct Index {
   }
 
   private async pushLanClipboard(): Promise<void> {
+    await this.applyPairUriIfPresent(this.macFsToken);
+    if (this.macFsError) return;
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
@@ -708,6 +793,13 @@ struct Index {
       } catch (_e5) {
         this.transferHistory = [];
       }
+      const rawPorts = this.pref.getSync('macFsPorts', '{}') as string;
+      try {
+        const parsedPorts = JSON.parse(rawPorts) as Record<string, number>;
+        if (parsedPorts && typeof parsedPorts === 'object') {
+          MacFileClient.loadHostPorts(parsedPorts);
+        }
+      } catch (_e6) {}
 
       // 兼容旧版本：若已有 host/username 但列表为空，自动迁移为第一条主机卡片
       if (this.recentHosts.length === 0 && this.host.trim() && this.username.trim()) {
@@ -802,6 +894,7 @@ struct Index {
       this.pref.putSync('sshFontSize', this.sshFontSize);
       this.pref.putSync('autoHideTopBar', this.autoHideTopBar);
       this.pref.putSync('transferHistory', JSON.stringify(this.transferHistory.slice(0, 30)));
+      this.pref.putSync('macFsPorts', JSON.stringify(MacFileClient.exportHostPorts()));
       this.pref.flush();
     } catch (_e) {
       // Ignore flush errors
@@ -2689,16 +2782,10 @@ struct Index {
   }
 
   private async loadMacFsDir(relPath: string): Promise<void> {
-    let h = this.getActiveFsHost();
-    let tok = this.macFsToken.trim();
-    const pair = MacFileClient.parsePairUri(tok);
-    if (pair) {
-      h = pair.host;
-      tok = pair.token;
-      this.macFsTargetHost = h;
-      this.macFsToken = tok;
-      this.sftpHostLabel = `${pair.os === 'win' ? 'Windows' : 'Mac'} 安全文件服务 (https://${h}:${pair.port})`;
-    }
+    await this.applyPairUriIfPresent(this.macFsToken);
+    if (this.macFsError) return;
+    const h = this.getActiveFsHost();
+    const tok = this.macFsToken.trim();
     if (!h || !tok) {
       this.macFsNeedToken = true;
       return;
@@ -2748,11 +2835,11 @@ struct Index {
       const res = await MacFileClient.uploadFromUri(h, tok, rel, uri);
       this.macFsBusy = false;
       if (res.ok) {
-        this.recordTransfer('up', fname, 0, h, true);
+        this.recordTransfer('up', fname, res.bytes || 0, h, true);
         this.showToast(`上传完成: ${fname}`);
         await this.loadMacFsDir(this.macFsPath);
       } else {
-        this.recordTransfer('up', fname, 0, h, false);
+        this.recordTransfer('up', fname, res.bytes || 0, h, false);
         this.showToast(res.error || '上传失败');
       }
     } catch (_e) {
@@ -2852,10 +2939,12 @@ struct Index {
     this.macFsMode = true;
     this.macFsTargetHost = h;
     this.inboxSourceLabel = label;
-    this.sftpHostLabel = `${label} 安全文件服务 (https://${h}:15910)`;
+    this.sftpHostLabel = `${label} 安全文件服务 (https://${h}:${MacFileClient.getHostPort(h)})`;
     this.macFsToken = SecureVault.loadPassword(h, '__macfs_token__');
     this.macFsError = '';
     this.macFsCertFp = '';
+    this.pendingRetrustFp = '';
+    this.pendingRetrustPem = '';
     this.macFsPath = '';
     this.macFsEntries = [];
     this.macFsOnline = false;
@@ -5487,8 +5576,8 @@ struct Index {
                   }
                 })
 
-              // 常用快捷组合键（⌘S / ⌘Z / ⌘W / Alt+Tab / Win+D）
-              ForEach(this.customShortcuts, (sc: QuickKey) => {
+              // 按会话平台自适应的常用快捷组合键（Mac: ⌘S/⌘Z/⌘W/⌘Tab/⌘C；Windows: Ctrl+S/Z/W/Alt+Tab/Ctrl+C）
+              ForEach(this.activeCapsuleShortcuts(), (sc: QuickKey) => {
                 Text(sc.label)
                   .fontSize(12)
                   .fontWeight(FontWeight.Bold)
@@ -5499,7 +5588,7 @@ struct Index {
                   .backgroundColor('#1E293B')
                   .border({ width: 0.8, color: '#475569' })
                   .onClick(() => this.tapQuickKey(sc))
-              }, (sc: QuickKey) => `sc_${sc.label}`)
+              }, (sc: QuickKey) => `sc_${this.activeSessionKind}_${sc.label}`)
 
               // 收回右侧贴边小把手
               Stack() {
@@ -5875,6 +5964,7 @@ struct Index {
           macFsBusy: this.macFsBusy,
           macFsError: this.macFsError,
           macFsCertFp: this.macFsCertFp,
+          pendingRetrustFp: this.pendingRetrustFp,
           transferHistory: this.transferHistory,
           sftpConnected: this.sftpConnected,
           sftpBusy: this.sftpBusy,
@@ -5935,6 +6025,8 @@ struct Index {
             }
           },
           onRetrustCert: () => { this.retrustActiveLanCert(); },
+          onConfirmRetrustCert: () => { this.confirmRetrustLanCert(); },
+          onCancelRetrustCert: () => { this.cancelRetrustLanCert(); },
           onScanPairQr: () => { this.scanPairQrCode(); },
           onPullLanClipboard: () => { this.pullLanClipboard(); },
           onPushLanClipboard: () => { this.pushLanClipboard(); },

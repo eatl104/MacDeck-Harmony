@@ -24,6 +24,7 @@ export struct FileTransferSheet {
   @Prop macFsBusy: boolean = false;
   @Prop macFsError: string = '';
   @Prop macFsCertFp: string = '';
+  @Prop pendingRetrustFp: string = '';
   @Prop transferHistory: MacTransferRecord[] = [];
   @State showHistory: boolean = false;
 
@@ -68,6 +69,8 @@ export struct FileTransferSheet {
   onSftpRemove: (entry: SftpEntry) => void = () => {};
   onSftpEnterDir: (entry: SftpEntry) => void = () => {};
   onRetrustCert: () => void = () => {};
+  onConfirmRetrustCert: () => void = () => {};
+  onCancelRetrustCert: () => void = () => {};
   onScanPairQr: () => void = () => {};
   onPullLanClipboard: () => void = () => {};
   onPushLanClipboard: () => void = () => {};
@@ -352,8 +355,31 @@ export struct FileTransferSheet {
                   .onClick(() => this.onLoadMacFsDir(''))
               }
               .width('100%')
-              if (this.macFsError && this.macFsError.indexOf('证书') >= 0) {
-                Button('重新信任服务器证书')
+              if (this.pendingRetrustFp) {
+                Column({ space: 6 }) {
+                  Text('请核对新的服务器证书 SHA-256 指纹：')
+                    .fontSize(11).fontWeight(FontWeight.Medium).fontColor('#FCD34D').width('100%')
+                  if (this.macFsCertFp) {
+                    Text(`原指纹: ${this.macFsCertFp}`)
+                      .fontSize(10).fontColor('#9CA3AF').width('100%')
+                  }
+                  Text(`新指纹: ${this.pendingRetrustFp}`)
+                    .fontSize(10).fontColor('#6EE7B7').width('100%')
+                  Row({ space: 8 }) {
+                    Button('确认信任新证书')
+                      .fontSize(11).height(30).borderRadius(10).layoutWeight(1)
+                      .backgroundColor('#D97706').fontColor('#FFFFFF')
+                      .onClick(() => this.onConfirmRetrustCert())
+                    Button('取消')
+                      .fontSize(11).height(30).borderRadius(10).padding({ left: 12, right: 12 })
+                      .backgroundColor('#374151').fontColor('#E5E7EB')
+                      .onClick(() => this.onCancelRetrustCert())
+                  }
+                  .width('100%')
+                }
+                .width('100%').padding(10).borderRadius(10).backgroundColor('#29D97706')
+              } else if (this.macFsError && this.macFsError.indexOf('证书') >= 0) {
+                Button('获取并核对新证书')
                   .fontSize(11).height(30).width('100%').borderRadius(10)
                   .backgroundColor('#D97706').fontColor('#FFFFFF')
                   .onClick(() => this.onRetrustCert())
@@ -407,7 +433,30 @@ export struct FileTransferSheet {
             .scrollBar(BarState.Off)
             .width('100%')
 
-            if (this.macFsCertFp) {
+            if (this.pendingRetrustFp) {
+              Column({ space: 6 }) {
+                Text('请核对新的服务器证书 SHA-256 指纹：')
+                  .fontSize(11).fontWeight(FontWeight.Medium).fontColor('#FCD34D').width('100%')
+                if (this.macFsCertFp) {
+                  Text(`原指纹: ${this.macFsCertFp}`)
+                    .fontSize(10).fontColor('#9CA3AF').width('100%')
+                }
+                Text(`新指纹: ${this.pendingRetrustFp}`)
+                  .fontSize(10).fontColor('#6EE7B7').width('100%')
+                Row({ space: 8 }) {
+                  Button('确认信任新证书')
+                    .fontSize(11).height(28).borderRadius(10).layoutWeight(1)
+                    .backgroundColor('#D97706').fontColor('#FFFFFF')
+                    .onClick(() => this.onConfirmRetrustCert())
+                  Button('取消')
+                    .fontSize(11).height(28).borderRadius(10).padding({ left: 12, right: 12 })
+                    .backgroundColor('#374151').fontColor('#E5E7EB')
+                    .onClick(() => this.onCancelRetrustCert())
+                }
+                .width('100%')
+              }
+              .width('100%').padding(10).borderRadius(10).backgroundColor('#29D97706')
+            } else if (this.macFsCertFp) {
               Row({ space: 6 }) {
                 Text(`TLS 已固定: ${this.macFsCertFp.substring(0, 23)}...`)
                   .fontSize(10).fontColor('#6EE7B7').layoutWeight(1)

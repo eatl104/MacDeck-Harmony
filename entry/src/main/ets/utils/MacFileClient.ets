@@ -22,12 +22,14 @@ export interface MacFileOpResult {
   ok: boolean;
   statusCode: number;
   error: string;
+  bytes?: number;
 }
 
 export interface MacCertPinResult {
   ok: boolean;
   fingerprint: string;
   error: string;
+  pem?: string;
 }
 
 export interface MacPairInfo {
@@ -35,6 +37,7 @@ export interface MacPairInfo {
   port: number;
   token: string;
   os: string;
+  fp: string;
 }
 
 export interface MacTransferRecord {
@@ -47,9 +50,15 @@ export interface MacTransferRecord {
   ts: number;
 }
 
+export interface MacStatResult {
+  size: number;
+  headHex: string;
+}
+
 interface StatResponse {
   exists?: boolean;
   size?: number;
+  headHex?: string;
 }
 
 interface PingResponse {
@@ -85,6 +94,37 @@ const UPLOAD_CHUNK_BYTES: number = 2 * 1024 * 1024; // 2 MB constant memory per 
 
 export class MacFileClient {
   private static caBaseDir: string = '/data/storage/el2/base/haps/entry/files';
+  private static hostPorts: Map<string, number> = new Map<string, number>();
+
+  static setHostPort(host: string, port: number): void {
+    const h = host.trim();
+    if (h && port > 0 && port <= 65535) {
+      MacFileClient.hostPorts.set(h, port);
+    }
+  }
+
+  static getHostPort(host: string): number {
+    const p = MacFileClient.hostPorts.get(host.trim());
+    return (p && p > 0 && p <= 65535) ? p : MAC_FILE_SERVER_PORT;
+  }
+
+  static loadHostPorts(mapObj: Record<string, number>): void {
+    const keys = Object.keys(mapObj);
+    for (let i = 0; i < keys.length; i++) {
+      const p = mapObj[keys[i]];
+      if (typeof p === 'number' && p > 0 && p <= 65535) {
+        MacFileClient.hostPorts.set(keys[i].trim(), p);
+      }
+    }
+  }
+
+  static exportHostPorts(): Record<string, number> {
+    const out: Record<string, number> = {};
+    MacFileClient.hostPorts.forEach((p: number, h: string) => {
+      out[h] = p;
+    });
+    return out;
+  }
 
   static setCaDir(dir: string): void {
     if (dir && dir.length > 0) {
@@ -119,8 +159,23 @@ export class MacFileClient {
     } catch (_e) {}
   }
 
-  private static baseUrl(host: string, port: number = MAC_FILE_SERVER_PORT): string {
-    return `https://${host.trim()}:${port}`;
+  private static baseUrl(host: string, port?: number): string {
+    const p = (port && port > 0 && port <= 65535) ? port : MacFileClient.getHostPort(host);
+    return `https://${host.trim()}:${p}`;
+  }
+
+  private static normalizeFp(fp: string): string {
+    return fp.replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+  }
+
+  private static bytesToHex(buf: ArrayBuffer, len: number): string {
+    const view = new Uint8Array(buf, 0, len);
+    let out = '';
+    for (let i = 0; i < view.length; i++) {
+      const hex = view[i].toString(16);
+      out += hex.length === 1 ? '0' + hex : hex;
+    }
+    return out;
   }
 
   private static applyTlsOptions(host: string, opts: http.HttpRequestOptions, allowTofuBootstrap: boolean = false): void {
@@ -143,7 +198,7 @@ export class MacFileClient {
     return fallback;
   }
 
-  static async fetchAndPinCert(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<MacCertPinResult> {
+  static async peekServerCert(host: string, port?: number): Promise<MacCertPinResult> {
     const req = http.createHttp();
     try {
       const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/cert`, {
@@ -156,19 +211,53 @@ export class MacFileClient {
       if (res.responseCode === 200 && typeof res.result === 'string') {
         const parsed = JSON.parse(res.result) as CertResponse;
         if (parsed.pem && parsed.pem.indexOf('BEGIN CERTIFICATE') >= 0) {
-          const p = MacFileClient.caPathFor(host);
-          const f = fileIo.openSync(p, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-          fileIo.writeSync(f.fd, parsed.pem);
-          fileIo.closeSync(f);
-          return { ok: true, fingerprint: parsed.fingerprint ? parsed.fingerprint : '', error: '' };
+          return {
+            ok: true,
+            fingerprint: parsed.fingerprint ? parsed.fingerprint : '',
+            pem: parsed.pem,
+            error: ''
+          };
         }
       }
       return { ok: false, fingerprint: '', error: '获取服务器证书失败' };
     } catch (_e) {
-      return { ok: false, fingerprint: '', error: '无法连接 Mac 安全文件服务' };
+      return { ok: false, fingerprint: '', error: '无法连接局域网安全文件服务' };
     } finally {
       req.destroy();
     }
+  }
+
+  static commitPinnedCert(host: string, pem: string): boolean {
+    if (!host.trim() || !pem || pem.indexOf('BEGIN CERTIFICATE') < 0) return false;
+    try {
+      const p = MacFileClient.caPathFor(host);
+      const f = fileIo.openSync(p, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      fileIo.writeSync(f.fd, pem);
+      fileIo.closeSync(f);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  static async fetchAndPinCert(host: string, port?: number, expectedFp?: string): Promise<MacCertPinResult> {
+    const peek = await MacFileClient.peekServerCert(host, port);
+    if (!peek.ok || !peek.pem) return peek;
+    if (expectedFp && expectedFp.trim().length > 0) {
+      const want = MacFileClient.normalizeFp(expectedFp);
+      const got = MacFileClient.normalizeFp(peek.fingerprint);
+      if (!got || want !== got) {
+        return {
+          ok: false,
+          fingerprint: peek.fingerprint,
+          error: '服务器证书指纹与配对码不匹配，已阻止连接'
+        };
+      }
+    }
+    if (!MacFileClient.commitPinnedCert(host, peek.pem)) {
+      return { ok: false, fingerprint: peek.fingerprint, error: '保存证书失败' };
+    }
+    return { ok: true, fingerprint: peek.fingerprint, error: '' };
   }
 
   static parsePairUri(raw: string): MacPairInfo | null {
@@ -179,29 +268,32 @@ export class MacFileClient {
     let port = MAC_FILE_SERVER_PORT;
     let token = '';
     let os = '';
+    let fp = '';
     const parts = query.split('&');
     for (let i = 0; i < parts.length; i++) {
       const eq = parts[i].indexOf('=');
       if (eq <= 0) continue;
-      const k = decodeURIComponent(parts[i].substring(0, eq));
-      const v = decodeURIComponent(parts[i].substring(eq + 1));
+      let k = '';
+      let v = '';
+      try {
+        k = decodeURIComponent(parts[i].substring(0, eq));
+        v = decodeURIComponent(parts[i].substring(eq + 1));
+      } catch (_e) {
+        continue;
+      }
       if (k === 'host') host = v.trim();
       else if (k === 'port') {
         const p = parseInt(v, 10);
         if (!isNaN(p) && p > 0 && p <= 65535) port = p;
       } else if (k === 'token') token = v.trim();
       else if (k === 'os') os = v.trim();
+      else if (k === 'fp') fp = v.trim();
     }
     if (!host || !token) return null;
-    return { host, port, token, os };
+    return { host, port, token, os, fp };
   }
 
-  static async retrustCert(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<MacCertPinResult> {
-    MacFileClient.clearPinnedCert(host);
-    return await MacFileClient.fetchAndPinCert(host, port);
-  }
-
-  static async pingInfo(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<MacCertPinResult> {
+  static async pingInfo(host: string, port?: number): Promise<MacCertPinResult> {
     const req = http.createHttp();
     try {
       const opts: http.HttpRequestOptions = {
@@ -226,13 +318,13 @@ export class MacFileClient {
     }
   }
 
-  static async ping(host: string, port: number = MAC_FILE_SERVER_PORT): Promise<boolean> {
+  static async ping(host: string, port?: number): Promise<boolean> {
     const info = await MacFileClient.pingInfo(host, port);
     return info.ok;
   }
 
   static async statFile(host: string, token: string, relPath: string,
-                        port: number = MAC_FILE_SERVER_PORT): Promise<number> {
+                        port?: number): Promise<MacStatResult> {
     const req = http.createHttp();
     try {
       const url = `${MacFileClient.baseUrl(host, port)}/api/stat?path=${encodeURIComponent(relPath)}`;
@@ -248,19 +340,19 @@ export class MacFileClient {
       if (res.responseCode === 200 && typeof res.result === 'string') {
         const parsed = JSON.parse(res.result) as StatResponse;
         if (parsed.exists && typeof parsed.size === 'number' && parsed.size > 0) {
-          return parsed.size;
+          return { size: parsed.size, headHex: parsed.headHex ? parsed.headHex : '' };
         }
       }
-      return 0;
+      return { size: 0, headHex: '' };
     } catch (_e) {
-      return 0;
+      return { size: 0, headHex: '' };
     } finally {
       req.destroy();
     }
   }
 
   static async listDir(host: string, token: string, relPath: string,
-                       port: number = MAC_FILE_SERVER_PORT): Promise<MacFileListResult> {
+                       port?: number): Promise<MacFileListResult> {
     if (!MacFileClient.hasPinnedCert(host)) {
       await MacFileClient.fetchAndPinCert(host, port);
     }
@@ -312,7 +404,7 @@ export class MacFileClient {
     relPath: string,
     localUri: string,
     onProgress?: (sent: number, total: number) => void,
-    port: number = MAC_FILE_SERVER_PORT
+    port?: number
   ): Promise<MacFileOpResult> {
     if (!MacFileClient.hasPinnedCert(host)) {
       await MacFileClient.fetchAndPinCert(host, port);
@@ -324,15 +416,19 @@ export class MacFileClient {
       if (totalSize === 0) {
         const emptyRes = await MacFileClient.putChunk(host, token, relPath, new ArrayBuffer(0), 0, false, port);
         if (onProgress && emptyRes.ok) onProgress(0, 0);
-        return emptyRes;
+        return { ok: emptyRes.ok, statusCode: emptyRes.statusCode, error: emptyRes.error, bytes: 0 };
       }
 
       let offset = 0;
       if (totalSize > UPLOAD_CHUNK_BYTES) {
         const existing = await MacFileClient.statFile(host, token, relPath, port);
-        if (existing > 0 && existing < totalSize) {
-          offset = existing;
-          if (onProgress) onProgress(offset, totalSize);
+        if (existing.size > 0 && existing.size < totalSize && existing.headHex.length > 0) {
+          const headBuf = new ArrayBuffer(Math.min(64, totalSize));
+          const hn = fileIo.readSync(src.fd, headBuf, { offset: 0, length: headBuf.byteLength });
+          if (hn > 0 && MacFileClient.bytesToHex(headBuf, hn) === existing.headHex.toLowerCase()) {
+            offset = existing.size;
+            if (onProgress) onProgress(offset, totalSize);
+          }
         }
       }
       const chunkBuf = new ArrayBuffer(Math.min(UPLOAD_CHUNK_BYTES, totalSize));
@@ -343,12 +439,12 @@ export class MacFileClient {
         const payload = (n === chunkBuf.byteLength) ? chunkBuf : chunkBuf.slice(0, n);
         const res = await MacFileClient.putChunk(host, token, relPath, payload, offset, offset > 0, port);
         if (!res.ok) {
-          return res;
+          return { ok: false, statusCode: res.statusCode, error: res.error, bytes: totalSize };
         }
         offset += n;
         if (onProgress) onProgress(offset, totalSize);
       }
-      return { ok: true, statusCode: 200, error: '' };
+      return { ok: true, statusCode: 200, error: '', bytes: totalSize };
     } catch (_e) {
       return { ok: false, statusCode: 0, error: '读取本地文件或流式上传失败' };
     } finally {
@@ -365,7 +461,7 @@ export class MacFileClient {
     data: ArrayBuffer,
     offset: number,
     append: boolean,
-    port: number
+    port?: number
   ): Promise<MacFileOpResult> {
     const req = http.createHttp();
     try {
@@ -404,7 +500,7 @@ export class MacFileClient {
     relPath: string,
     dstFd: number,
     onProgress?: (received: number, total: number) => void,
-    port: number = MAC_FILE_SERVER_PORT
+    port?: number
   ): Promise<MacFileOpResult> {
     if (!MacFileClient.hasPinnedCert(host)) {
       await MacFileClient.fetchAndPinCert(host, port);
@@ -454,7 +550,7 @@ export class MacFileClient {
   }
 
   static async mkdir(host: string, token: string, relPath: string,
-                     port: number = MAC_FILE_SERVER_PORT): Promise<MacFileOpResult> {
+                     port?: number): Promise<MacFileOpResult> {
     const req = http.createHttp();
     try {
       const url = `${MacFileClient.baseUrl(host, port)}/api/mkdir?path=${encodeURIComponent(relPath)}`;
@@ -477,7 +573,7 @@ export class MacFileClient {
   }
 
   static async remove(host: string, token: string, relPath: string,
-                      port: number = MAC_FILE_SERVER_PORT): Promise<MacFileOpResult> {
+                      port?: number): Promise<MacFileOpResult> {
     const req = http.createHttp();
     try {
       const url = `${MacFileClient.baseUrl(host, port)}/api/file?path=${encodeURIComponent(relPath)}`;
@@ -500,7 +596,7 @@ export class MacFileClient {
   }
 
   static async pollInbox(host: string, token: string,
-                         port: number = MAC_FILE_SERVER_PORT): Promise<MacInboxItem[]> {
+                         port?: number): Promise<MacInboxItem[]> {
     if (!host.trim() || !token.trim() || !MacFileClient.hasPinnedCert(host)) return [];
     const req = http.createHttp();
     try {
@@ -526,7 +622,7 @@ export class MacFileClient {
   }
 
   static async ackInbox(host: string, token: string, id: string,
-                        port: number = MAC_FILE_SERVER_PORT): Promise<boolean> {
+                        port?: number): Promise<boolean> {
     const req = http.createHttp();
     try {
       const url = `${MacFileClient.baseUrl(host, port)}/api/inbox/ack?id=${encodeURIComponent(id)}`;
@@ -548,7 +644,7 @@ export class MacFileClient {
   }
 
   static async getClipboardText(host: string, token: string,
-                                port: number = MAC_FILE_SERVER_PORT): Promise<string> {
+                                port?: number): Promise<string> {
     if (!host.trim() || !token.trim()) return '';
     if (!MacFileClient.hasPinnedCert(host)) {
       await MacFileClient.fetchAndPinCert(host, port);
@@ -577,7 +673,7 @@ export class MacFileClient {
   }
 
   static async setClipboardText(host: string, token: string, text: string,
-                                port: number = MAC_FILE_SERVER_PORT): Promise<boolean> {
+                                port?: number): Promise<boolean> {
     if (!host.trim() || !token.trim() || !text) return false;
     if (!MacFileClient.hasPinnedCert(host)) {
       await MacFileClient.fetchAndPinCert(host, port);
@@ -606,7 +702,7 @@ export class MacFileClient {
   }
 
   static async getClipboardImage(host: string, token: string,
-                                 port: number = MAC_FILE_SERVER_PORT): Promise<ArrayBuffer | null> {
+                                 port?: number): Promise<ArrayBuffer | null> {
     if (!host.trim() || !token.trim()) return null;
     if (!MacFileClient.hasPinnedCert(host)) {
       await MacFileClient.fetchAndPinCert(host, port);

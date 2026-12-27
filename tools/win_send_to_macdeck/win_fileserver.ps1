@@ -94,11 +94,25 @@ if ($needSave -or -not (Test-Path -LiteralPath $ConfigPath)) {
 
 if ($ShowToken) {
     $lanIp = Get-PrimaryLanIp
-    $pairUri = "macdeck://pair?host=${lanIp}&port=$($cfg.port)&token=$($cfg.token)&os=win"
+    $fp = ""
+    if (Test-Path -LiteralPath $CertPemPath) {
+        try {
+            $cObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($CertPemPath)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $hash = $sha.ComputeHash($cObj.RawData)
+            $fp = (($hash | ForEach-Object { $_.ToString("X2") }) -join ":")
+            $sha.Dispose()
+        } catch {}
+    }
+    $encHost = [Uri]::EscapeDataString($lanIp)
+    $encTok = [Uri]::EscapeDataString([string]$cfg.token)
+    $encFp = [Uri]::EscapeDataString($fp)
+    $pairUri = "macdeck://pair?host=${encHost}&port=$($cfg.port)&token=${encTok}&os=win&fp=${encFp}"
     Write-Host "MacDeck Windows 安全文件服务" -ForegroundColor Cyan
     Write-Host "  地址: https://${lanIp}:$($cfg.port)"
     Write-Host "  目录: $($cfg.root)"
     Write-Host "  Token: $($cfg.token)" -ForegroundColor Green
+    if ($fp) { Write-Host "  证书指纹: $fp" }
     Write-Host "  配对码: $pairUri" -ForegroundColor Yellow
     exit 0
 }
@@ -477,10 +491,27 @@ public class MacDeckWinServer
                         string target = SafeResolve(rel);
                         if (target == null || !File.Exists(target))
                         {
-                            SendJson(ssl, 200, new { ok = true, exists = false, size = 0L });
+                            SendJson(ssl, 200, new { ok = true, exists = false, size = 0L, headHex = "" });
                             return;
                         }
-                        SendJson(ssl, 200, new { ok = true, exists = true, size = new FileInfo(target).Length });
+                        long sz = new FileInfo(target).Length;
+                        string headHex = "";
+                        if (sz > 0)
+                        {
+                            try
+                            {
+                                using (var fs = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                                {
+                                    byte[] hb = new byte[(int)Math.Min(64, sz)];
+                                    int n = fs.Read(hb, 0, hb.Length);
+                                    var sb = new StringBuilder(n * 2);
+                                    for (int i = 0; i < n; i++) sb.Append(hb[i].ToString("x2"));
+                                    headHex = sb.ToString();
+                                }
+                            }
+                            catch {}
+                        }
+                        SendJson(ssl, 200, new { ok = true, exists = true, size = sz, headHex = headHex });
                         return;
                     }
 
@@ -709,15 +740,23 @@ public class MacDeckWinServer
                         else if (path == "/api/clipboard")
                         {
                             string txt = payload.ContainsKey("text") ? Convert.ToString(payload["text"]) : "";
-                            if (!string.IsNullOrEmpty(txt))
+                            if (string.IsNullOrEmpty(txt))
                             {
-                                var t = new Thread(() =>
-                                {
-                                    try { Clipboard.SetText(txt); } catch {}
-                                });
-                                t.SetApartmentState(ApartmentState.STA);
-                                t.Start();
-                                t.Join(2000);
+                                SendJson(ssl, 400, new { ok = false, error = "Empty text" });
+                                return;
+                            }
+                            bool clipOk = false;
+                            var t = new Thread(() =>
+                            {
+                                try { Clipboard.SetText(txt); clipOk = true; } catch {}
+                            });
+                            t.SetApartmentState(ApartmentState.STA);
+                            t.Start();
+                            t.Join(2000);
+                            if (!clipOk)
+                            {
+                                SendJson(ssl, 500, new { ok = false, error = "Clipboard write failed" });
+                                return;
                             }
                             SendJson(ssl, 200, new { ok = true });
                             return;
