@@ -25,6 +25,8 @@ const DEFAULT_TECH_LEXICON: string[] = [
   '撤销', '保存', '刷新', '断开', '重连', '证书', '指纹', '配对', '只读模式'
 ];
 
+const VALID_HOTWORD_RE: RegExp = /^[\u4e00-\u9fa5a-zA-Z0-9_-]{2,20}$/;
+
 export class VoiceInputController {
   private engine: speechRecognizer.SpeechRecognitionEngine | null = null;
   private activeMode: 'long' | 'short' = 'long';
@@ -33,6 +35,7 @@ export class VoiceInputController {
   private committedText: string = '';
   private currentPartial: string = '';
   private finalSent: boolean = false;
+  private endedSent: boolean = false;
   private cbs: VoiceCallbacks | null = null;
   private activeOpts: VoiceStartOptions = {};
 
@@ -48,13 +51,19 @@ export class VoiceInputController {
     const seen = new Set<string>();
     const out: string[] = [];
     for (let i = 0; i < words.length && out.length < maxCount; i++) {
-      const w = words[i].trim();
-      if (w.length < 2 || w.length > 20) continue;
-      if (seen.has(w)) continue;
-      seen.add(w);
-      out.push(w);
+      const cleaned = words[i].trim().replace(/[^\u4e00-\u9fa5a-zA-Z0-9_-]/g, '');
+      if (!VALID_HOTWORD_RE.test(cleaned)) continue;
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      out.push(cleaned);
     }
     return out;
+  }
+
+  private notifyEnd(): void {
+    if (this.endedSent) return;
+    this.endedSent = true;
+    if (this.cbs) this.cbs.onEnd();
   }
 
   private async ensureMicPermission(ctx: common.UIAbilityContext): Promise<boolean> {
@@ -110,15 +119,9 @@ export class VoiceInputController {
     const b = seg.trim();
     if (!a) return b;
     if (!b) return a;
+    // Handle cumulative/revised callbacks without eating legitimate repeated words across clauses
     if (b.startsWith(a)) return b;
     if (a.endsWith(b)) return a;
-    // Deduplicate overlapping boundary between previous committed text and new segment
-    const maxOverlap = Math.min(a.length, b.length, 16);
-    for (let len = maxOverlap; len >= 2; len--) {
-      if (a.endsWith(b.substring(0, len))) {
-        return `${a}${b.substring(len)}`;
-      }
-    }
     return `${a}${b}`;
   }
 
@@ -126,10 +129,10 @@ export class VoiceInputController {
     let txt = raw.trim();
     if (!txt) return '';
 
-    // 1. User custom correction dictionary (wrong -> right)
+    // 1. User custom correction dictionary (longest key first to avoid short-substring shadowing)
     const dict = this.activeOpts.correctionDict;
     if (dict) {
-      const keys = Object.keys(dict);
+      const keys = Object.keys(dict).sort((a: string, b: string) => b.length - a.length);
       for (let i = 0; i < keys.length; i++) {
         const wrong = keys[i].trim();
         const right = dict[keys[i]];
@@ -139,23 +142,31 @@ export class VoiceInputController {
       }
     }
 
-    // 2. Spoken punctuation commands (optional, default on)
+    // 2. Spoken punctuation commands only at standalone/punctuation boundaries (avoids corrupting e.g. "把逗号删掉")
     if (this.activeOpts.enableVoicePunct !== false) {
-      txt = txt
-        .replace(/换行/g, '\n')
-        .replace(/逗号/g, '，')
-        .replace(/句号/g, '。')
-        .replace(/问号/g, '？')
-        .replace(/感叹号/g, '！')
-        .replace(/冒号/g, '：')
-        .replace(/分号/g, '；')
-        .replace(/空格/g, ' ');
+      const punctMap: Record<string, string> = {
+        '换行': '\n',
+        '逗号': '，',
+        '句号': '。',
+        '问号': '？',
+        '感叹号': '！',
+        '冒号': '：',
+        '分号': '；',
+        '空格': ' '
+      };
+      txt = txt.replace(
+        /(^|[\s，,。？！：；])(换行|逗号|句号|问号|感叹号|冒号|分号|空格)(?=$|[\s，,。？！：；])/g,
+        (_m: string, pre: string, cmd: string): string => {
+          const sym = punctMap[cmd];
+          return sym ? `${pre.trim()}${sym}` : `${pre}${cmd}`;
+        }
+      );
     }
 
-    // 3. Light filler cleanup & duplicate punctuation normalization (optional, default on)
+    // 3. Repeated leading filler cleanup & duplicate punctuation normalization
     if (this.activeOpts.enablePostProcess !== false) {
       txt = txt
-        .replace(/^(嗯|啊|呃|额|那个|就是说|然后那个)[，,、\s]*/g, '')
+        .replace(/^((嗯|啊|呃|额|那个|就是说|然后那个)[，,、\s]*)+/g, '')
         .replace(/([，,。？！：；])\1+/g, '$1')
         .replace(/[ \t]{2,}/g, ' ')
         .trim();
@@ -188,6 +199,7 @@ export class VoiceInputController {
     this.committedText = '';
     this.currentPartial = '';
     this.finalSent = false;
+    this.endedSent = false;
     this.sessionId = `vs_${Date.now()}`;
 
     const listener: speechRecognizer.RecognitionListener = {
@@ -209,8 +221,8 @@ export class VoiceInputController {
             if (processed.length > 0 && this.cbs) {
               this.cbs.onFinal(processed);
             }
-            if (this.cbs) this.cbs.onEnd();
           }
+          this.notifyEnd();
           return;
         }
         if (result && result.isFinal) {
@@ -237,7 +249,7 @@ export class VoiceInputController {
             this.cbs.onFinal(processed);
           }
         }
-        if (this.cbs) this.cbs.onEnd();
+        this.notifyEnd();
       },
       onError: (_sid: string, code: number, msg: string) => {
         this.listening = false;
@@ -251,7 +263,7 @@ export class VoiceInputController {
         } else if (this.cbs) {
           this.cbs.onError(msg ? `语音识别失败(${code}): ${msg}` : `语音识别失败(${code})`);
         }
-        if (this.cbs) this.cbs.onEnd();
+        this.notifyEnd();
       }
     };
 
@@ -268,14 +280,23 @@ export class VoiceInputController {
     );
 
     const isLong = this.activeMode === 'long';
-    const buildStartParams = (withLexicon: boolean): speechRecognizer.StartParams => {
+    const buildStartParams = (tier: number): speechRecognizer.StartParams => {
+      // tier 0: mode-appropriate params + sessionGeneralLexicon
+      // tier 1: mode-appropriate params without lexicon
+      // tier 2: minimal safe params
       const startExtra: Record<string, Object> = {
-        'recognitionMode': 0,
-        'vadBegin': isLong ? 4000 : 3500,
-        'vadEnd': 3500,
-        'maxAudioDuration': isLong ? 300000 : 60000
+        'recognitionMode': 0
       };
-      if (withLexicon && sessionLexicon.length > 0) {
+      if (tier <= 1) {
+        if (isLong) {
+          startExtra['maxAudioDuration'] = 300000;
+        } else {
+          startExtra['vadBegin'] = 3500;
+          startExtra['vadEnd'] = 3500;
+          startExtra['maxAudioDuration'] = 60000;
+        }
+      }
+      if (tier === 0 && sessionLexicon.length > 0) {
         startExtra['sessionGeneralLexicon'] = sessionLexicon;
       }
       return {
@@ -287,18 +308,23 @@ export class VoiceInputController {
 
     try {
       eng.setListener(listener);
-      try {
-        eng.startListening(buildStartParams(true));
-      } catch (_lexErr) {
-        // Fallback if device CoreSpeechKit rejects sessionGeneralLexicon
-        eng.startListening(buildStartParams(false));
+      let started = false;
+      for (let tier = 0; tier <= 2 && !started; tier++) {
+        try {
+          eng.startListening(buildStartParams(tier));
+          started = true;
+        } catch (_tierErr) {
+          if (tier === 2) {
+            throw new Error('startListening failed');
+          }
+        }
       }
       this.listening = true;
       cbs.onStart();
     } catch (_e) {
       this.listening = false;
       cbs.onError('启动语音识别失败');
-      cbs.onEnd();
+      this.notifyEnd();
     }
   }
 

@@ -69,6 +69,7 @@ struct Index {
   private topBarAutoHideTimer: number = -1;
   private refreshReconnectTimer: number = -1;
   private isRefreshingReconnect: boolean = false;
+  private prefSaveTimer: number = -1;
   @State showPanel: boolean = false; // 会话中弹出设置弹窗
   @State homeTab: number = 0; // 0=远程主机首页, 1=设置页
   @State searchQuery: string = '';
@@ -616,7 +617,22 @@ struct Index {
     }
   }
 
+  private scheduleSavePreferences(): void {
+    if (this.prefSaveTimer !== -1) {
+      clearTimeout(this.prefSaveTimer);
+    }
+    this.prefSaveTimer = setTimeout(() => {
+      this.prefSaveTimer = -1;
+      this.savePreferences();
+    }, 500);
+  }
+
   aboutToDisappear(): void {
+    if (this.prefSaveTimer !== -1) {
+      clearTimeout(this.prefSaveTimer);
+      this.prefSaveTimer = -1;
+      this.savePreferences();
+    }
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
     this.clearTopBarAutoHide();
@@ -3504,17 +3520,31 @@ struct Index {
         if (parts[i].trim().length >= 2) words.push(parts[i].trim());
       }
     }
-    // 2. Saved host aliases & usernames
+    // 2. Active session host & saved host aliases/usernames
+    if (this.username.trim().length >= 2) words.push(this.username.trim());
+    if (this.lastRdpProfile) {
+      const rAlias = this.lastRdpProfile.alias;
+      if (rAlias) words.push(rAlias);
+      if (this.lastRdpProfile.username) words.push(this.lastRdpProfile.username);
+    }
+    if (this.lastSshProfile) {
+      const sAlias = this.lastSshProfile.alias;
+      if (sAlias) words.push(sAlias);
+      if (this.lastSshProfile.username) words.push(this.lastSshProfile.username);
+    }
     for (let i = 0; i < this.recentHosts.length; i++) {
-      if (this.recentHosts[i].alias) words.push(this.recentHosts[i].alias!);
+      const al = this.recentHosts[i].alias;
+      if (al) words.push(al);
       if (this.recentHosts[i].username) words.push(this.recentHosts[i].username);
     }
     for (let i = 0; i < this.rdpHosts.length; i++) {
-      if (this.rdpHosts[i].alias) words.push(this.rdpHosts[i].alias!);
+      const al = this.rdpHosts[i].alias;
+      if (al) words.push(al);
       if (this.rdpHosts[i].username) words.push(this.rdpHosts[i].username);
     }
     for (let i = 0; i < this.sshHosts.length; i++) {
-      if (this.sshHosts[i].alias) words.push(this.sshHosts[i].alias!);
+      const al = this.sshHosts[i].alias;
+      if (al) words.push(al);
       if (this.sshHosts[i].username) words.push(this.sshHosts[i].username);
     }
     // 3. Recent transferred filenames (stem)
@@ -4082,14 +4112,14 @@ struct Index {
         }.width('100%')
 
         Column({ space: 4 }) {
-          Text('自定义语音热词（逗号或空格分隔，2~20字）')
+          Text('自定义语音热词（中英文/数字，逗号或空格分隔，2~20字）')
             .fontSize(12).fontColor('#374151').width('100%')
           TextInput({ placeholder: '例如: MacDeck, 客厅电脑, Kubernetes, 项目名', text: this.voiceCustomHotwords })
             .height(38).fontSize(13).fontColor('#111827').placeholderColor('#9CA3AF')
             .backgroundColor('#F3F4F6').borderRadius(10)
             .onChange((v: string) => {
               this.voiceCustomHotwords = v;
-              this.savePreferences();
+              this.scheduleSavePreferences();
             })
         }.width('100%')
 
@@ -4101,7 +4131,7 @@ struct Index {
             .backgroundColor('#F3F4F6').borderRadius(10)
             .onChange((v: string) => {
               this.voiceCorrectionDict = v;
-              this.savePreferences();
+              this.scheduleSavePreferences();
             })
         }.width('100%')
       }
