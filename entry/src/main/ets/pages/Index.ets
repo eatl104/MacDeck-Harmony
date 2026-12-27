@@ -67,6 +67,8 @@ struct Index {
   private lastProbeMs: number = 0;
   private probingHosts: Set<string> = new Set<string>();
   private topBarAutoHideTimer: number = -1;
+  private refreshReconnectTimer: number = -1;
+  private isRefreshingReconnect: boolean = false;
   @State showPanel: boolean = false; // 会话中弹出设置弹窗
   @State homeTab: number = 0; // 0=远程主机首页, 1=设置页
   @State searchQuery: string = '';
@@ -288,6 +290,7 @@ struct Index {
   onPageHide(): void {
     this.pageVisible = false;
     this.clearReconnectTimer();
+    this.clearRefreshReconnectTimer();
   }
 
   private clearReconnectTimer(): void {
@@ -322,6 +325,7 @@ struct Index {
   }
 
   private onSessionModeChanged(): void {
+    if (this.isRefreshingReconnect) return;
     const inSession = this.connected || this.sshActive;
     this.applyImmersiveBar(inSession);
     if (this.connected && this.showTopBar) {
@@ -332,6 +336,14 @@ struct Index {
     if (!inSession) {
       this.probeHomeHostsOnline();
     }
+  }
+
+  private clearRefreshReconnectTimer(): void {
+    if (this.refreshReconnectTimer !== -1) {
+      clearTimeout(this.refreshReconnectTimer);
+      this.refreshReconnectTimer = -1;
+    }
+    this.isRefreshingReconnect = false;
   }
 
   private applyImmersiveBar(immersive: boolean): void {
@@ -438,10 +450,18 @@ struct Index {
       const canMac = !wasRdp && !!this.host.trim() && !!this.username.trim();
       if ((wasRdp && rdpProf) || canMac) {
         this.showToast(wasRdp ? '画面无帧率，正在重置并重连 RDP...' : '画面无帧率，正在重置并重连 Mac...');
+        this.clearRefreshReconnectTimer();
+        this.isRefreshingReconnect = true;
         this.stopPolling();
         macshare.disconnect();
         this.connected = false;
-        setTimeout(() => {
+        this.refreshReconnectTimer = setTimeout(() => {
+          this.refreshReconnectTimer = -1;
+          if (!this.isRefreshingReconnect || !this.pageVisible) {
+            this.isRefreshingReconnect = false;
+            return;
+          }
+          this.isRefreshingReconnect = false;
           if (wasRdp && rdpProf) {
             this.doRdpConnect(rdpProf, rdpPass, true);
           } else if (canMac) {
@@ -455,9 +475,9 @@ struct Index {
     this.showToast('已请求刷新画面');
   }
 
-  private async applyPairUriIfPresent(raw: string): Promise<boolean> {
+  private async applyPairUriIfPresent(raw: string): Promise<'none' | 'ok' | 'pin_failed'> {
     const parsed = MacFileClient.parsePairUri(raw);
-    if (!parsed) return false;
+    if (!parsed) return 'none';
     this.macFsTargetHost = parsed.host;
     this.macFsToken = parsed.token;
     this.macFsCertFp = '';
@@ -477,15 +497,16 @@ struct Index {
       if (!pin.ok) {
         this.macFsError = pin.error || '证书指纹校验失败';
         this.showToast(this.macFsError, 3500);
-        return true;
+        return 'pin_failed';
       }
       this.macFsCertFp = pin.fingerprint;
     }
-    return true;
+    return 'ok';
   }
 
   private async retrustActiveLanCert(): Promise<void> {
-    await this.applyPairUriIfPresent(this.macFsToken);
+    const pairStatus = await this.applyPairUriIfPresent(this.macFsToken);
+    if (pairStatus === 'pin_failed') return;
     const h = this.getActiveFsHost();
     if (!h) return;
     this.macFsBusy = true;
@@ -535,13 +556,11 @@ struct Index {
       const result: scanBarcode.ScanResult = await scanBarcode.startScanForResult(ctx, options);
       const raw = result && result.originalValue ? result.originalValue.trim() : '';
       if (!raw) return;
-      const wasPair = await this.applyPairUriIfPresent(raw);
-      if (wasPair) {
-        if (!this.macFsError) {
-          this.showToast(`扫码成功: ${this.macFsTargetHost}`);
-          await this.loadMacFsDir('');
-        }
-      } else {
+      const pairStatus = await this.applyPairUriIfPresent(raw);
+      if (pairStatus === 'ok') {
+        this.showToast(`扫码成功: ${this.macFsTargetHost}`);
+        await this.loadMacFsDir('');
+      } else if (pairStatus === 'none') {
         this.macFsToken = raw;
         await this.loadMacFsDir('');
       }
@@ -551,8 +570,8 @@ struct Index {
   }
 
   private async pullLanClipboard(): Promise<void> {
-    await this.applyPairUriIfPresent(this.macFsToken);
-    if (this.macFsError) return;
+    const pairStatus = await this.applyPairUriIfPresent(this.macFsToken);
+    if (pairStatus === 'pin_failed') return;
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
@@ -572,8 +591,8 @@ struct Index {
   }
 
   private async pushLanClipboard(): Promise<void> {
-    await this.applyPairUriIfPresent(this.macFsToken);
-    if (this.macFsError) return;
+    const pairStatus = await this.applyPairUriIfPresent(this.macFsToken);
+    if (pairStatus === 'pin_failed') return;
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
@@ -594,6 +613,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.clearReconnectTimer();
+    this.clearRefreshReconnectTimer();
     this.clearTopBarAutoHide();
     this.clearLongPressTimer();
     this.stopKeyRepeat();
@@ -2782,8 +2802,9 @@ struct Index {
   }
 
   private async loadMacFsDir(relPath: string): Promise<void> {
-    await this.applyPairUriIfPresent(this.macFsToken);
-    if (this.macFsError) return;
+    const pairStatus = await this.applyPairUriIfPresent(this.macFsToken);
+    if (pairStatus === 'pin_failed') return;
+    this.macFsError = '';
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim();
     if (!h || !tok) {
@@ -3305,6 +3326,7 @@ struct Index {
   private doDisconnectAll(): void {
     this.shouldAutoReconnect = false;
     this.clearReconnectTimer();
+    this.clearRefreshReconnectTimer();
     this.reconnectAttempts = 0;
     this.isAutoReconnecting = false;
     this.lastRdpPassword = '';

@@ -1,5 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { util } from '@kit.ArkTS';
 import { SftpEntry } from 'libmacshare.so';
 
 export interface MacInboxItem {
@@ -198,6 +200,28 @@ export class MacFileClient {
     return fallback;
   }
 
+  private static async computePemSha256(pem: string): Promise<string> {
+    try {
+      const m = pem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
+      if (!m || !m[1]) return '';
+      const b64 = m[1].replace(/\s+/g, '');
+      const helper = new util.Base64Helper();
+      const der: Uint8Array = helper.decodeSync(b64);
+      const md = cryptoFramework.createMd('SHA256');
+      await md.update({ data: der });
+      const digest = await md.digest();
+      const bytes = digest.data;
+      const parts: string[] = [];
+      for (let i = 0; i < bytes.length; i++) {
+        const h = bytes[i].toString(16).toUpperCase();
+        parts.push(h.length === 1 ? '0' + h : h);
+      }
+      return parts.join(':');
+    } catch (_e) {
+      return '';
+    }
+  }
+
   static async peekServerCert(host: string, port?: number): Promise<MacCertPinResult> {
     const req = http.createHttp();
     try {
@@ -211,9 +235,14 @@ export class MacFileClient {
       if (res.responseCode === 200 && typeof res.result === 'string') {
         const parsed = JSON.parse(res.result) as CertResponse;
         if (parsed.pem && parsed.pem.indexOf('BEGIN CERTIFICATE') >= 0) {
+          // Always derive SHA-256 locally from the PEM DER bytes; never trust server-claimed fingerprint
+          const localFp = await MacFileClient.computePemSha256(parsed.pem);
+          if (!localFp) {
+            return { ok: false, fingerprint: '', error: '证书格式无效，无法计算指纹' };
+          }
           return {
             ok: true,
-            fingerprint: parsed.fingerprint ? parsed.fingerprint : '',
+            fingerprint: localFp,
             pem: parsed.pem,
             error: ''
           };
@@ -439,7 +468,7 @@ export class MacFileClient {
         const payload = (n === chunkBuf.byteLength) ? chunkBuf : chunkBuf.slice(0, n);
         const res = await MacFileClient.putChunk(host, token, relPath, payload, offset, offset > 0, port);
         if (!res.ok) {
-          return { ok: false, statusCode: res.statusCode, error: res.error, bytes: totalSize };
+          return { ok: false, statusCode: res.statusCode, error: res.error, bytes: offset };
         }
         offset += n;
         if (onProgress) onProgress(offset, totalSize);

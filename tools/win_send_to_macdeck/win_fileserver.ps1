@@ -92,31 +92,6 @@ if ($needSave -or -not (Test-Path -LiteralPath $ConfigPath)) {
     [System.IO.File]::WriteAllText($ConfigPath, $jsonOut, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-if ($ShowToken) {
-    $lanIp = Get-PrimaryLanIp
-    $fp = ""
-    if (Test-Path -LiteralPath $CertPemPath) {
-        try {
-            $cObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($CertPemPath)
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            $hash = $sha.ComputeHash($cObj.RawData)
-            $fp = (($hash | ForEach-Object { $_.ToString("X2") }) -join ":")
-            $sha.Dispose()
-        } catch {}
-    }
-    $encHost = [Uri]::EscapeDataString($lanIp)
-    $encTok = [Uri]::EscapeDataString([string]$cfg.token)
-    $encFp = [Uri]::EscapeDataString($fp)
-    $pairUri = "macdeck://pair?host=${encHost}&port=$($cfg.port)&token=${encTok}&os=win&fp=${encFp}"
-    Write-Host "MacDeck Windows 安全文件服务" -ForegroundColor Cyan
-    Write-Host "  地址: https://${lanIp}:$($cfg.port)"
-    Write-Host "  目录: $($cfg.root)"
-    Write-Host "  Token: $($cfg.token)" -ForegroundColor Green
-    if ($fp) { Write-Host "  证书指纹: $fp" }
-    Write-Host "  配对码: $pairUri" -ForegroundColor Yellow
-    exit 0
-}
-
 # Ensure self-signed TLS certificate in Cert:\CurrentUser\My (no Admin needed)
 function Ensure-TlsCert {
     $lanIps = Get-LanIps
@@ -175,6 +150,31 @@ function Ensure-TlsCert {
 }
 
 $tlsCert = Ensure-TlsCert
+
+if ($ShowToken) {
+    $lanIp = Get-PrimaryLanIp
+    $fp = ""
+    if (Test-Path -LiteralPath $CertPemPath) {
+        try {
+            $cObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($CertPemPath)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $hash = $sha.ComputeHash($cObj.RawData)
+            $fp = (($hash | ForEach-Object { $_.ToString("X2") }) -join ":")
+            $sha.Dispose()
+        } catch {}
+    }
+    $encHost = [Uri]::EscapeDataString($lanIp)
+    $encTok = [Uri]::EscapeDataString([string]$cfg.token)
+    $encFp = [Uri]::EscapeDataString($fp)
+    $pairUri = "macdeck://pair?host=${encHost}&port=$($cfg.port)&token=${encTok}&os=win&fp=${encFp}"
+    Write-Host "MacDeck Windows 安全文件服务" -ForegroundColor Cyan
+    Write-Host "  地址: https://${lanIp}:$($cfg.port)"
+    Write-Host "  目录: $($cfg.root)"
+    Write-Host "  Token: $($cfg.token)" -ForegroundColor Green
+    if ($fp) { Write-Host "  证书指纹: $fp" }
+    Write-Host "  配对码: $pairUri" -ForegroundColor Yellow
+    exit 0
+}
 
 if ($EnsureOnly) {
     exit 0
