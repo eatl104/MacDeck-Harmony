@@ -264,6 +264,11 @@ struct Index {
   private pinchStartDist: number = 0;
   private pinchStartZoom: number = 1.0;
   private pinchActive: boolean = false;
+  private edgeScrollTimer: number = -1;
+  private edgeScrollTick: number = 0;
+  private edgePointerX: number = 0;
+  private edgePointerY: number = 0;
+  private vMouseActive: boolean = false;
 
   private getAbilityContext(): common.UIAbilityContext | null {
     try {
@@ -306,6 +311,7 @@ struct Index {
     this.pageVisible = false;
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
+    this.stopEdgeAutoScroll();
   }
 
   private clearReconnectTimer(): void {
@@ -649,6 +655,7 @@ struct Index {
     this.clearTopBarAutoHide();
     this.clearLongPressTimer();
     this.clearTwoFingerRightTimer();
+    this.stopEdgeAutoScroll();
     this.stopKeyRepeat();
     this.stopLanScan();
     this.clearToastTimer();
@@ -1810,6 +1817,113 @@ struct Index {
     if (this.panY < -maxPanY) this.panY = -maxPanY;
   }
 
+  private followCursorWithPan(): void {
+    if (this.zoomScale <= 1.02 || this.screenW <= 0 || this.screenH <= 0) return;
+    const marginX = Math.min(56, this.screenW * 0.14);
+    const topSafe = (this.showTopBar ? 52 : 16) + 28;
+    const bottomSafe = this.activeBottomInset() + (this.kbDockMode === 1 ? 66 : 24) + 28;
+    const minY = Math.min(topSafe, this.screenH * 0.35);
+    const maxY = Math.max(minY + 40, this.screenH - bottomSafe);
+    const sx = this.cursorScreenX();
+    const sy = this.cursorScreenY();
+    let changed = false;
+    if (sx < marginX) {
+      this.panX += (marginX - sx);
+      changed = true;
+    } else if (sx > this.screenW - marginX) {
+      this.panX -= (sx - (this.screenW - marginX));
+      changed = true;
+    }
+    if (sy < minY) {
+      this.panY += (minY - sy);
+      changed = true;
+    } else if (sy > maxY) {
+      this.panY -= (sy - maxY);
+      changed = true;
+    }
+    if (changed) {
+      this.clampPan();
+    }
+  }
+
+  private stopEdgeAutoScroll(): void {
+    if (this.edgeScrollTimer !== -1) {
+      clearInterval(this.edgeScrollTimer);
+      this.edgeScrollTimer = -1;
+    }
+  }
+
+  private startEdgeAutoScroll(): void {
+    if (this.edgeScrollTimer !== -1) return;
+    this.edgeScrollTick = 0;
+    this.edgeScrollTimer = setInterval(() => {
+      if (!this.connected || this.readOnly || (!this.touchActive && !this.vMouseActive)) {
+        this.stopEdgeAutoScroll();
+        return;
+      }
+      if (this.pinchActive || this.maxTouchPoints >= 2) return;
+      this.edgeScrollTick++;
+      const sx = this.cursorScreenX();
+      const sy = this.cursorScreenY();
+      const edgeX = Math.min(48, this.screenW * 0.12);
+      const topSafe = (this.showTopBar ? 52 : 16) + 24;
+      const bottomSafe = this.activeBottomInset() + (this.kbDockMode === 1 ? 66 : 24) + 24;
+      const minY = Math.min(topSafe, this.screenH * 0.32);
+      const maxY = Math.max(minY + 40, this.screenH - bottomSafe);
+
+      // A. Continuous zoomed viewport pan while holding at edge
+      if (this.zoomScale > 1.02) {
+        const step = 14;
+        let panDx = 0;
+        let panDy = 0;
+        if (sx < edgeX) {
+          panDx = step;
+        } else if (sx > this.screenW - edgeX) {
+          panDx = -step;
+        }
+        if (sy < minY) {
+          panDy = step;
+        } else if (sy > maxY) {
+          panDy = -step;
+        }
+        if (panDx !== 0 || panDy !== 0) {
+          const oldPanX = this.panX;
+          const oldPanY = this.panY;
+          this.panX += panDx;
+          this.panY += panDy;
+          this.clampPan();
+          const movedX = this.panX - oldPanX;
+          const movedY = this.panY - oldPanY;
+          if (movedX !== 0 || movedY !== 0) {
+            if (!this.trackpadMode && this.directButtonDown) {
+              const norm = this.mapScreenToNormalized(this.edgePointerX, this.edgePointerY);
+              this.cursorX = norm[0];
+              this.cursorY = norm[1];
+            } else if (this.areaW > 0 && this.areaH > 0) {
+              this.cursorX = this.clamp01(this.cursorX - movedX / (this.areaW * this.zoomScale));
+              this.cursorY = this.clamp01(this.cursorY - movedY / (this.areaH * this.zoomScale));
+            }
+            const btnMask = (this.touchDragging || this.directButtonDown || this.vMouseDragLock) ? 1 : 0;
+            macshare.sendPointer(this.cursorX, this.cursorY, btnMask);
+            return;
+          }
+        }
+      }
+
+      // B. Remote page vertical auto-scroll while dragging near top/bottom edge
+      const isDragging = this.touchDragging || this.directButtonDown || this.vMouseDragLock;
+      if (isDragging && (this.edgeScrollTick % 2 === 0)) {
+        if (this.cursorY <= 0.08 || sy < minY) {
+          this.emitScroll(0, 1);
+          macshare.sendPointer(this.cursorX, this.cursorY, 1);
+        } else if (this.cursorY >= 0.92 || sy > maxY) {
+          this.emitScroll(0, -1);
+          macshare.sendPointer(this.cursorX, this.cursorY, 1);
+        }
+      }
+    }, 60);
+  }
+
   private cycleZoom(): void {
     if (this.zoomScale < 1.2) {
       this.zoomScale = 1.25;
@@ -1961,6 +2075,7 @@ struct Index {
         }
       } else if (nPts >= 2) {
         this.clearLongPressTimer();
+        this.stopEdgeAutoScroll();
         this.longPressReadyDrag = false;
         this.maxTouchPoints = Math.max(this.maxTouchPoints, nPts);
         if (this.directButtonDown) {
@@ -2030,12 +2145,16 @@ struct Index {
         this.panY += dy;
         this.clampPan();
       } else if (!this.readOnly && this.maxTouchPoints === 1 && !this.longPressFired) {
+        this.edgePointerX = px;
+        this.edgePointerY = py;
         const norm = this.mapScreenToNormalized(px, py);
         this.cursorX = norm[0];
         this.cursorY = norm[1];
         if (this.longPressReadyDrag) {
           this.longPressReadyDrag = false;
           this.directButtonDown = true;
+          this.followCursorWithPan();
+          this.startEdgeAutoScroll();
           macshare.sendPointer(this.cursorX, this.cursorY, 1);
           this.lastMoveSendMs = now;
         } else if (!this.directButtonDown && this.zoomScale > 1.05) {
@@ -2045,17 +2164,24 @@ struct Index {
           return;
         } else if (!this.directButtonDown && this.touchMoved) {
           this.directButtonDown = true;
+          this.followCursorWithPan();
+          this.startEdgeAutoScroll();
           macshare.sendPointer(this.cursorX, this.cursorY, 1);
           this.lastMoveSendMs = now;
-        } else if (this.directButtonDown && (now - this.lastMoveSendMs) >= MOVE_THROTTLE_MS) {
-          this.lastMoveSendMs = now;
-          macshare.sendPointer(this.cursorX, this.cursorY, 1);
+        } else if (this.directButtonDown) {
+          this.followCursorWithPan();
+          this.startEdgeAutoScroll();
+          if ((now - this.lastMoveSendMs) >= MOVE_THROTTLE_MS) {
+            this.lastMoveSendMs = now;
+            macshare.sendPointer(this.cursorX, this.cursorY, 1);
+          }
         }
       }
     } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
       if (!this.touchActive) return;
       if (e.type === TouchType.Cancel || nPts <= 1) {
         this.clearLongPressTimer();
+        this.stopEdgeAutoScroll();
         if (!this.readOnly) {
           if (this.directButtonDown) {
             const norm = this.mapScreenToNormalized(px, py);
@@ -2142,6 +2268,7 @@ struct Index {
         }
       } else if (nPts > this.maxTouchPoints) {
         this.clearLongPressTimer();
+        this.stopEdgeAutoScroll();
         this.longPressReadyDrag = false;
         this.maxTouchPoints = nPts;
         this.lastX = px;
@@ -2217,8 +2344,12 @@ struct Index {
           macshare.sendPointer(this.cursorX, this.cursorY, 1);
         }
         const sens = this.trackpadSpeedPct / 100.0;
-        this.cursorX = this.clamp01(this.cursorX + (dx * sens) / this.areaW);
-        this.cursorY = this.clamp01(this.cursorY + (dy * sens) / this.areaH);
+        const divW = this.areaW * (1 + (this.zoomScale - 1) * 0.5);
+        const divH = this.areaH * (1 + (this.zoomScale - 1) * 0.5);
+        this.cursorX = this.clamp01(this.cursorX + (dx * sens) / divW);
+        this.cursorY = this.clamp01(this.cursorY + (dy * sens) / divH);
+        this.followCursorWithPan();
+        this.startEdgeAutoScroll();
         if ((now - this.lastMoveSendMs) >= MOVE_THROTTLE_MS) {
           this.lastMoveSendMs = now;
           const btnMask = (this.touchDragging || this.vMouseDragLock) ? 1 : 0;
@@ -2229,6 +2360,7 @@ struct Index {
       if (!this.touchActive) return;
       if (e.type === TouchType.Cancel || nPts <= 1) {
         this.clearLongPressTimer();
+        this.stopEdgeAutoScroll();
         if (!this.readOnly) {
           if (this.touchDragging) {
             macshare.sendPointer(this.cursorX, this.cursorY, 0);
@@ -3526,6 +3658,7 @@ struct Index {
     this.lastRdpPassword = '';
     this.clearLongPressTimer();
     this.clearTwoFingerRightTimer();
+    this.stopEdgeAutoScroll();
     this.stopKeyRepeat();
     this.stopPolling();
     this.pendingInboxItems = [];
@@ -3902,6 +4035,7 @@ struct Index {
     const pt = (touches && touches.length > 0) ? touches[0] : (e.changedTouches && e.changedTouches.length > 0 ? e.changedTouches[0] : null);
     if (!pt) return;
     if (e.type === TouchType.Down) {
+      this.vMouseActive = true;
       this.vMouseMoveLastX = pt.windowX;
       this.vMouseMoveLastY = pt.windowY;
       this.vMouseBodyMoved = false;
@@ -3920,6 +4054,8 @@ struct Index {
       if (!this.readOnly && this.areaW > 0 && this.areaH > 0) {
         this.cursorX = this.clamp01(this.cursorX + dx / (this.areaW * this.zoomScale));
         this.cursorY = this.clamp01(this.cursorY + dy / (this.areaH * this.zoomScale));
+        this.followCursorWithPan();
+        this.startEdgeAutoScroll();
         const now = Date.now();
         if ((now - this.lastMoveSendMs) >= MOVE_THROTTLE_MS) {
           this.lastMoveSendMs = now;
@@ -3927,6 +4063,8 @@ struct Index {
         }
       }
     } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
+      this.vMouseActive = false;
+      this.stopEdgeAutoScroll();
       if (!this.readOnly) {
         if (!this.vMouseBodyMoved) {
           // 轻点中间圆圈 = 左键单击
