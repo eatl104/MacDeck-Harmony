@@ -145,7 +145,7 @@ def ensure_tls_cert(force_regen=False):
         # Regenerate once if existing cert lacks IP SAN for strict TLS verification
         try:
             chk = subprocess.run(
-                ["openssl", "x509", "-in", CERT_PATH, "-noout", "-ext", "subjectAltName"],
+                ["openssl", "x509", "-in", CERT_PATH, "-noout", "-text"],
                 capture_output=True, text=True, timeout=3
             )
             if "IP Address:" in chk.stdout:
@@ -169,6 +169,26 @@ def ensure_tls_cert(force_regen=False):
 
 
 def get_lan_ip():
+    # Prefer real RFC1918 LAN IP (192.168.x.x / 10.x.x.x / 172.16-31.x.x) over Clash/VPN TUN (198.18.x.x)
+    try:
+        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
+        candidates = []
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("inet "):
+                parts = line.split()
+                if len(parts) >= 2:
+                    ip = parts[1]
+                    if ip.startswith("192.168.") or ip.startswith("10.") or ip.startswith("172."):
+                        if is_lan_ip(ip) and not ip.startswith("127.") and not ip.startswith("169.254."):
+                            candidates.append(ip)
+        for ip in candidates:
+            if ip.startswith("192.168."):
+                return ip
+        if candidates:
+            return candidates[0]
+    except Exception:
+        pass
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("192.168.1.1", 80))
