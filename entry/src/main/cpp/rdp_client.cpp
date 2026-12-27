@@ -660,6 +660,9 @@ void RdpClient::drain_inputs_on_worker(rdp_freerdp* inst) {
                 if (op.button == 2) {
                     freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON2 | PTR_FLAGS_DOWN, x, y);
                     freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON2, x, y);
+                } else if (op.button == 4) {
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON3 | PTR_FLAGS_DOWN, x, y);
+                    freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON3, x, y);
                 } else if (op.button == 3) {
                     freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON1 | PTR_FLAGS_DOWN, x, y);
                     freerdp_input_send_mouse_event(inst->input, PTR_FLAGS_BUTTON1, x, y);

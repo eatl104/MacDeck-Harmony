@@ -34,6 +34,7 @@ import { SshTerminalView } from '../components/SshTerminalView';
 import { SessionSwitcherSheet } from '../components/SessionSwitcherSheet';
 import { FileTransferSheet } from '../components/FileTransferSheet';
 import { VirtualMouseOverlay } from '../components/VirtualMouseOverlay';
+import { GestureGuideModal } from '../components/GestureGuideModal';
 
 const PREF_NAME = 'macshare_prefs';
 const MOVE_THROTTLE_MS = 16; // ~60Hz pointer move cap
@@ -178,6 +179,7 @@ struct Index {
   @State voiceCustomHotwords: string = '';
   @State voiceCorrectionDict: string = '';
   @State showQuickTypeBar: boolean = false; // 悬浮胶囊上方的快捷打字输入条
+  @State showGestureGuide: boolean = false; // 手势说明弹窗
   @State showVirtualMouse: boolean = false; // 向日葵风屏幕虚拟鼠标（左键/滚轮/右键/拖拽锁）
   @State vMouseX: number = 220;
   @State vMouseY: number = 320;
@@ -192,6 +194,7 @@ struct Index {
   @State statsText: string = '未连接 · 点击下方连接 Mac';
   @State toastText: string = '';
   @State fps: number = 0;
+  @State fpsHistory: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
   private activeRdpHostKey: string = '';
   private activeSshHostKey: string = '';
@@ -241,6 +244,12 @@ struct Index {
   private scrollAccumY: number = 0;
   private downTimeMs: number = 0;
   private lastTapTimeMs: number = 0;
+  private lastTwoFingerTapMs: number = 0;
+  private twoFingerRightTimer: number = -1;
+  private longPressReadyDrag: boolean = false;
+  private threeFingerStartX: number = 0;
+  private threeFingerStartY: number = 0;
+  private threeFingerSwipeFired: boolean = false;
   private lastMoveSendMs: number = 0;
   private vMouseBodyMoved: boolean = false;
   private vMouseMoveLastX: number = 0;
@@ -639,6 +648,7 @@ struct Index {
     this.clearRefreshReconnectTimer();
     this.clearTopBarAutoHide();
     this.clearLongPressTimer();
+    this.clearTwoFingerRightTimer();
     this.stopKeyRepeat();
     this.stopLanScan();
     this.clearToastTimer();
@@ -653,6 +663,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.showGestureGuide) {
+      this.showGestureGuide = false;
+      return true;
+    }
     if (this.showFileModal) {
       this.closeFileModal();
       return true;
@@ -1845,6 +1859,68 @@ struct Index {
     return 1000.0 / pct;
   }
 
+  private clearTwoFingerRightTimer(): void {
+    if (this.twoFingerRightTimer !== -1) {
+      clearTimeout(this.twoFingerRightTimer);
+      this.twoFingerRightTimer = -1;
+    }
+  }
+
+  private handleTwoFingerTapComplete(now: number): void {
+    if ((now - this.lastTwoFingerTapMs) < 320) {
+      this.clearTwoFingerRightTimer();
+      this.lastTwoFingerTapMs = 0;
+      this.triggerHaptic();
+      this.showTopBar = !this.showTopBar;
+      if (this.showTopBar) {
+        this.scheduleTopBarAutoHide();
+      }
+    } else {
+      this.lastTwoFingerTapMs = now;
+      this.clearTwoFingerRightTimer();
+      this.twoFingerRightTimer = setTimeout(() => {
+        this.twoFingerRightTimer = -1;
+        if (!this.readOnly && this.connected) {
+          macshare.clickAtCursor(2);
+        }
+      }, 280);
+    }
+  }
+
+  private handleThreeFingerMove(px: number, py: number): void {
+    if (this.threeFingerSwipeFired) return;
+    const dxTotal = px - this.threeFingerStartX;
+    const dyTotal = py - this.threeFingerStartY;
+    if (dyTotal < -55 && Math.abs(dyTotal) > Math.abs(dxTotal) * 1.3) {
+      this.threeFingerSwipeFired = true;
+      this.triggerHaptic();
+      if (this.activeSessionKind === 'mac') {
+        macshare.sendKeyTap(0xFF52, 4);
+        this.showToast('调度中心');
+      }
+    } else if (Math.abs(dxTotal) > 65 && Math.abs(dxTotal) > Math.abs(dyTotal) * 1.3) {
+      this.threeFingerSwipeFired = true;
+      this.triggerHaptic();
+      if (this.activeSessionKind === 'mac') {
+        macshare.sendKeyTap(dxTotal > 0 ? 0xFF51 : 0xFF53, 4);
+        this.showToast('切换桌面');
+      }
+    }
+  }
+
+  private fpsWavePoints(): Array<[number, number]> {
+    const pts: Array<[number, number]> = [];
+    const n = this.fpsHistory.length;
+    if (n <= 1) return [[0, 12], [44, 12]];
+    for (let i = 0; i < n; i++) {
+      const x = (i * 44) / (n - 1);
+      const clamped = Math.max(0, Math.min(120, this.fpsHistory[i]));
+      const y = 12 - (clamped / 120) * 11;
+      pts.push([x, y]);
+    }
+    return pts;
+  }
+
   private handleDirectTouch(e: TouchEvent, touches: Array<TouchObject>, nPts: number, primary: TouchObject): void {
     const now = Date.now();
     const px = primary.x;
@@ -1855,6 +1931,8 @@ struct Index {
         this.touchActive = true;
         this.touchMoved = false;
         this.longPressFired = false;
+        this.longPressReadyDrag = false;
+        this.threeFingerSwipeFired = false;
         this.directButtonDown = false;
         this.pinchActive = false;
         this.maxTouchPoints = Math.max(1, nPts);
@@ -1875,15 +1953,15 @@ struct Index {
             this.longPressTimer = setTimeout(() => {
               this.longPressTimer = -1;
               if (this.touchActive && !this.touchMoved && this.maxTouchPoints === 1 && !this.readOnly) {
-                this.longPressFired = true;
+                this.longPressReadyDrag = true;
                 this.triggerHaptic();
-                macshare.clickAtCursor(2);
               }
-            }, 450);
+            }, 360);
           }
         }
       } else if (nPts >= 2) {
         this.clearLongPressTimer();
+        this.longPressReadyDrag = false;
         this.maxTouchPoints = Math.max(this.maxTouchPoints, nPts);
         if (this.directButtonDown) {
           this.directButtonDown = false;
@@ -1891,6 +1969,11 @@ struct Index {
         }
         this.lastX = px;
         this.lastY = py;
+        if (nPts >= 3) {
+          this.threeFingerStartX = px;
+          this.threeFingerStartY = py;
+          this.threeFingerSwipeFired = false;
+        }
         if (touches.length >= 2) {
           this.pinchStartDist = this.touchDistance(touches[0], touches[1]);
           this.pinchStartZoom = this.zoomScale;
@@ -1907,6 +1990,11 @@ struct Index {
       if (Math.abs(px - this.downX) > 8 || Math.abs(py - this.downY) > 8) {
         this.touchMoved = true;
         this.clearLongPressTimer();
+      }
+
+      if (nPts >= 3 || this.maxTouchPoints >= 3) {
+        this.handleThreeFingerMove(px, py);
+        return;
       }
 
       if (nPts >= 2 && touches.length >= 2) {
@@ -1945,7 +2033,17 @@ struct Index {
         const norm = this.mapScreenToNormalized(px, py);
         this.cursorX = norm[0];
         this.cursorY = norm[1];
-        if (!this.directButtonDown && this.touchMoved) {
+        if (this.longPressReadyDrag) {
+          this.longPressReadyDrag = false;
+          this.directButtonDown = true;
+          macshare.sendPointer(this.cursorX, this.cursorY, 1);
+          this.lastMoveSendMs = now;
+        } else if (!this.directButtonDown && this.zoomScale > 1.05) {
+          this.panX += dx;
+          this.panY += dy;
+          this.clampPan();
+          return;
+        } else if (!this.directButtonDown && this.touchMoved) {
           this.directButtonDown = true;
           macshare.sendPointer(this.cursorX, this.cursorY, 1);
           this.lastMoveSendMs = now;
@@ -1965,17 +2063,31 @@ struct Index {
             this.cursorY = norm[1];
             macshare.sendPointer(this.cursorX, this.cursorY, 0);
             this.directButtonDown = false;
+          } else if (this.longPressReadyDrag) {
+            this.longPressReadyDrag = false;
+            macshare.clickAtCursor(2);
+          } else if (this.maxTouchPoints >= 3) {
+            if (!this.threeFingerSwipeFired && !this.touchMoved && (now - this.downTimeMs) < 350) {
+              this.triggerHaptic();
+              macshare.clickAtCursor(4);
+            }
+          } else if (this.maxTouchPoints === 2) {
+            if (!this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 320) {
+              this.handleTwoFingerTapComplete(now);
+            }
           } else if (!this.longPressFired && !this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 350) {
             const norm = this.mapScreenToNormalized(px, py);
             this.cursorX = norm[0];
             this.cursorY = norm[1];
             macshare.sendPointer(this.cursorX, this.cursorY, 0);
-            macshare.clickAtCursor(this.maxTouchPoints >= 2 ? 2 : 1);
+            macshare.clickAtCursor(1);
           }
         }
         this.touchActive = false;
         this.touchMoved = false;
         this.longPressFired = false;
+        this.longPressReadyDrag = false;
+        this.threeFingerSwipeFired = false;
         this.pinchActive = false;
         this.maxTouchPoints = 0;
       }
@@ -2003,6 +2115,8 @@ struct Index {
         this.touchActive = true;
         this.touchMoved = false;
         this.pinchActive = false;
+        this.longPressReadyDrag = false;
+        this.threeFingerSwipeFired = false;
         this.maxTouchPoints = Math.max(1, nPts);
         this.downX = this.lastX = px;
         this.downY = this.lastY = py;
@@ -2015,11 +2129,28 @@ struct Index {
           macshare.sendPointer(this.cursorX, this.cursorY, 1);
         } else {
           this.touchDragging = false;
+          if (!this.readOnly && nPts === 1) {
+            this.clearLongPressTimer();
+            this.longPressTimer = setTimeout(() => {
+              this.longPressTimer = -1;
+              if (this.touchActive && !this.touchMoved && this.maxTouchPoints === 1 && !this.touchDragging && !this.readOnly) {
+                this.longPressReadyDrag = true;
+                this.triggerHaptic();
+              }
+            }, 360);
+          }
         }
       } else if (nPts > this.maxTouchPoints) {
+        this.clearLongPressTimer();
+        this.longPressReadyDrag = false;
         this.maxTouchPoints = nPts;
         this.lastX = px;
         this.lastY = py;
+        if (nPts >= 3) {
+          this.threeFingerStartX = px;
+          this.threeFingerStartY = py;
+          this.threeFingerSwipeFired = false;
+        }
         if (touches.length >= 2) {
           this.pinchStartDist = this.touchDistance(touches[0], touches[1]);
           this.pinchStartZoom = this.zoomScale;
@@ -2039,6 +2170,12 @@ struct Index {
 
       if (Math.abs(px - this.downX) > 6 || Math.abs(py - this.downY) > 6) {
         this.touchMoved = true;
+        this.clearLongPressTimer();
+      }
+
+      if (nPts >= 3 || this.maxTouchPoints >= 3) {
+        this.handleThreeFingerMove(px, py);
+        return;
       }
 
       if (nPts >= 2 || this.maxTouchPoints >= 2) {
@@ -2074,6 +2211,11 @@ struct Index {
         this.panY += dy;
         this.clampPan();
       } else if (!this.readOnly) {
+        if (this.longPressReadyDrag && this.maxTouchPoints === 1) {
+          this.longPressReadyDrag = false;
+          this.touchDragging = true;
+          macshare.sendPointer(this.cursorX, this.cursorY, 1);
+        }
         const sens = this.trackpadSpeedPct / 100.0;
         this.cursorX = this.clamp01(this.cursorX + (dx * sens) / this.areaW);
         this.cursorY = this.clamp01(this.cursorY + (dy * sens) / this.areaH);
@@ -2086,17 +2228,27 @@ struct Index {
     } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
       if (!this.touchActive) return;
       if (e.type === TouchType.Cancel || nPts <= 1) {
+        this.clearLongPressTimer();
         if (!this.readOnly) {
           if (this.touchDragging) {
             macshare.sendPointer(this.cursorX, this.cursorY, 0);
             this.touchDragging = false;
             this.lastTapTimeMs = 0;
+          } else if (this.longPressReadyDrag) {
+            this.longPressReadyDrag = false;
+            macshare.clickAtCursor(2);
+          } else if (this.maxTouchPoints >= 3) {
+            if (!this.threeFingerSwipeFired && !this.touchMoved && (now - this.downTimeMs) < 350) {
+              this.triggerHaptic();
+              macshare.clickAtCursor(4);
+            }
+          } else if (this.maxTouchPoints === 2) {
+            if (!this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 320) {
+              this.handleTwoFingerTapComplete(now);
+            }
           } else if (!this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 320) {
             if (this.vMouseDragLock) {
               this.setVMouseDragLock(false);
-            } else if (this.maxTouchPoints >= 2) {
-              macshare.clickAtCursor(2);
-              this.lastTapTimeMs = 0;
             } else {
               macshare.clickAtCursor(1);
               this.lastTapTimeMs = now;
@@ -2107,6 +2259,8 @@ struct Index {
         }
         this.touchActive = false;
         this.touchMoved = false;
+        this.longPressReadyDrag = false;
+        this.threeFingerSwipeFired = false;
         this.pinchActive = false;
         this.maxTouchPoints = 0;
       }
@@ -2129,6 +2283,9 @@ struct Index {
       const dt = (now - this.lastPollTime) / 1000.0;
       if (dt >= 0.8) {
         this.fps = Math.round((st.decodedFrames - this.lastDecodedFrames) / dt);
+        const nextHist = this.fpsHistory.slice(1);
+        nextHist.push(this.fps);
+        this.fpsHistory = nextHist;
         this.lastDecodedFrames = st.decodedFrames;
         this.lastPollTime = now;
       }
@@ -3368,6 +3525,7 @@ struct Index {
     this.isAutoReconnecting = false;
     this.lastRdpPassword = '';
     this.clearLongPressTimer();
+    this.clearTwoFingerRightTimer();
     this.stopKeyRepeat();
     this.stopPolling();
     this.pendingInboxItems = [];
@@ -4146,6 +4304,34 @@ struct Index {
       .borderRadius(20)
       .backgroundColor('#FFFFFF')
       .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
+
+      // 手势说明入口
+      Row() {
+        Column({ space: 2 }) {
+          Text('手势说明')
+            .fontSize(14)
+            .fontColor('#111827')
+            .fontWeight(FontWeight.Medium)
+          Text('查看触控板与直接点按的全部手势（含三指手势）')
+            .fontSize(11)
+            .fontColor('#6B7280')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Text('›')
+          .fontSize(20)
+          .fontColor('#9CA3AF')
+      }
+      .width('100%')
+      .padding(16)
+      .borderRadius(20)
+      .backgroundColor('#FFFFFF')
+      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
+      .onClick(() => {
+        this.showGestureGuide = true;
+        this.showPanel = false;
+      })
     }
     .width('100%')
   }
@@ -5312,6 +5498,16 @@ struct Index {
                     })
                 )
 
+              Button('手势')
+                .fontSize(11)
+                .height(28)
+                .padding({ left: 6, right: 6 })
+                .backgroundColor('#374151')
+                .onClick(() => {
+                  this.showGestureGuide = true;
+                  this.showPanel = false;
+                })
+
               Button('设置')
                 .fontSize(11)
                 .height(28)
@@ -5338,14 +5534,6 @@ struct Index {
         .backgroundColor('#CC111827')
       } else if (this.connected) {
         Row({ space: 6 }) {
-          if (this.showStatsHud) {
-            Text(`${this.fps}fps`)
-              .fontSize(10)
-              .fontColor('#D1D5DB')
-              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-              .borderRadius(12)
-              .backgroundColor('#66111827')
-          }
           Blank()
           if (this.enableAudio) {
             Button(this.audioMuted ? '🔇' : '🔊')
@@ -6422,6 +6610,57 @@ struct Index {
         .backgroundColor('#E8111827')
         .border({ width: 0.8, color: '#4460A5FA' })
         .position({ x: '5%', y: 52 })
+      }
+
+      // 左下角实时帧率波形 HUD 小胶囊（隐藏顶栏时显示）
+      if (this.connected && !this.showTopBar && this.showStatsHud) {
+        Row({ space: 6 }) {
+          Column()
+            .width(6)
+            .height(6)
+            .borderRadius(3)
+            .backgroundColor(this.fps > 0 ? '#22C55E' : '#F59E0B')
+
+          Text(`${this.fps} 帧/秒`)
+            .fontSize(11)
+            .fontColor('#F3F4F6')
+
+          Polyline({ width: 44, height: 14 })
+            .points(this.fpsWavePoints())
+            .stroke('#22C55E')
+            .strokeWidth(1.5)
+            .fillOpacity(0)
+
+          Column()
+            .width(0.8)
+            .height(10)
+            .backgroundColor('#44FFFFFF')
+
+          Text(this.activeSessionKind === 'rdp' ? 'RDP' : this.codec.toUpperCase())
+            .fontSize(11)
+            .fontColor('#9CA3AF')
+        }
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+        .borderRadius(14)
+        .backgroundColor('#B8111827')
+        .border({ width: 0.6, color: '#26FFFFFF' })
+        .position({ x: 12, y: '100%' })
+        .translate({ y: -38 })
+        .hitTestBehavior(HitTestMode.None)
+      }
+
+      // 手势说明弹窗
+      if (this.showGestureGuide) {
+        GestureGuideModal({
+          currentTrackpadMode: this.trackpadMode,
+          isMacSession: this.activeSessionKind !== 'rdp',
+          onClose: () => { this.showGestureGuide = false; },
+          onSwitchMode: (useTrackpad: boolean) => {
+            this.trackpadMode = useTrackpad;
+            this.savePreferences();
+            this.showToast(useTrackpad ? '已切换为触控板模式' : '已切换为直接点按模式');
+          }
+        })
       }
     }
     .width('100%')

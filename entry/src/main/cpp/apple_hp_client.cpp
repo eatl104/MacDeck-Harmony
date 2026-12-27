@@ -457,6 +457,10 @@ void AppleHpClient::send_click_normalized(float nx, float ny, int button) {
         send_pointer_normalized(nx, ny, 0x02);
         push_delay(20);
         send_pointer_normalized(nx, ny, 0x00);
+    } else if (button == 4) {
+        send_pointer_normalized(nx, ny, 0x04);
+        push_delay(20);
+        send_pointer_normalized(nx, ny, 0x00);
     } else if (button == 3) {
         for (int i = 0; i < 2; ++i) {
             send_pointer_normalized(nx, ny, 0x01);
