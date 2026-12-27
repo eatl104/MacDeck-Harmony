@@ -597,24 +597,26 @@ struct Index {
   }
 
   private async pushLanClipboard(): Promise<void> {
+    let txt = '';
+    try {
+      const pb = pasteboard.getSystemPasteboard();
+      const data = await pb.getData();
+      txt = data ? data.getPrimaryText() : '';
+    } catch (_e) {
+      this.showToast('未获剪贴板权限或读取失败');
+      return;
+    }
+    if (!txt) {
+      this.showToast('手机剪贴板暂无文字');
+      return;
+    }
     const pairStatus = await this.applyPairUriIfPresent(this.macFsToken);
     if (pairStatus === 'pin_failed') return;
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
-    try {
-      const pb = pasteboard.getSystemPasteboard();
-      const data = await pb.getData();
-      const txt = data ? data.getPrimaryText() : '';
-      if (!txt) {
-        this.showToast('手机剪贴板暂无文字');
-        return;
-      }
-      const ok = await MacFileClient.setClipboardText(h, tok, txt);
-      this.showToast(ok ? `已发送到电脑剪贴板 (${txt.length} 字)` : '发送剪贴板失败');
-    } catch (_e) {
-      this.showToast('未获剪贴板权限或读取失败');
-    }
+    const ok = await MacFileClient.setClipboardText(h, tok, txt);
+    this.showToast(ok ? `已发送到电脑剪贴板 (${txt.length} 字)` : '发送剪贴板失败');
   }
 
   private scheduleSavePreferences(): void {
@@ -3004,6 +3006,10 @@ struct Index {
     this.showFileModal = true;
     MacFileClient.pingInfo(h).then((info: MacCertPinResult) => {
       this.macFsOnline = info.ok;
+      if (info.ok && info.error === 'CERT_MISMATCH') {
+        this.macFsError = '服务器证书已变更，请点击下方「重新信任服务器证书」核对新指纹';
+        return;
+      }
       if (info.fingerprint) this.macFsCertFp = info.fingerprint;
       if (info.ok && this.macFsToken) {
         this.loadMacFsDir(this.macFsPath);
@@ -6188,6 +6194,7 @@ struct Index {
           showNewFolderInput: $showNewFolderInput,
           newFolderName: $newFolderName,
           onClose: () => this.closeFileModal(),
+          onToast: (msg: string) => this.showToast(msg),
           onPickAndAddToRdpShare: () => { this.pickAndAddToRdpShare(); },
           onRefreshRdpShareList: () => this.refreshRdpShareList(),
           onSaveFromRdpShare: (entry: SftpEntry) => { this.saveFromRdpShare(entry); },
@@ -6201,9 +6208,14 @@ struct Index {
             }
           },
           onRedetectMacFs: () => {
-            MacFileClient.ping(this.getActiveFsHost()).then((ok: boolean) => {
-              this.macFsOnline = ok;
-              if (ok && this.macFsToken) this.loadMacFsDir(this.macFsPath);
+            MacFileClient.pingInfo(this.getActiveFsHost()).then((info: MacCertPinResult) => {
+              this.macFsOnline = info.ok;
+              if (info.ok && info.error === 'CERT_MISMATCH') {
+                this.macFsError = '服务器证书已变更，请点击下方「重新信任服务器证书」核对新指纹';
+                return;
+              }
+              if (info.fingerprint) this.macFsCertFp = info.fingerprint;
+              if (info.ok && this.macFsToken) this.loadMacFsDir(this.macFsPath);
             });
           },
           onOpenMacSftpFallback: () => this.openMacSftpFallback(),

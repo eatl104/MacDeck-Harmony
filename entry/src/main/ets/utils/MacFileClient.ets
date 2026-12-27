@@ -323,28 +323,47 @@ export class MacFileClient {
   }
 
   static async pingInfo(host: string, port?: number): Promise<MacCertPinResult> {
-    const req = http.createHttp();
-    try {
-      const opts: http.HttpRequestOptions = {
-        method: http.RequestMethod.GET,
-        connectTimeout: 1200,
-        readTimeout: 1200,
-        expectDataType: http.HttpDataType.STRING
-      };
-      MacFileClient.applyTlsOptions(host, opts, true);
-      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/ping`, opts);
-      if (res.responseCode === 200 && typeof res.result === 'string') {
-        const parsed = JSON.parse(res.result) as PingResponse;
-        if (parsed.ok === true) {
-          return { ok: true, fingerprint: parsed.fingerprint ? parsed.fingerprint : '', error: '' };
+    const tryPing = async (skipTls: boolean): Promise<MacCertPinResult> => {
+      const req = http.createHttp();
+      try {
+        const opts: http.HttpRequestOptions = {
+          method: http.RequestMethod.GET,
+          connectTimeout: 1200,
+          readTimeout: 1200,
+          expectDataType: http.HttpDataType.STRING
+        };
+        if (skipTls) {
+          opts.remoteValidation = 'skip';
+        } else {
+          MacFileClient.applyTlsOptions(host, opts, true);
         }
+        const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/ping`, opts);
+        if (res.responseCode === 200 && typeof res.result === 'string') {
+          const parsed = JSON.parse(res.result) as PingResponse;
+          if (parsed.ok === true) {
+            return {
+              ok: true,
+              fingerprint: parsed.fingerprint ? parsed.fingerprint : '',
+              error: skipTls ? 'CERT_MISMATCH' : ''
+            };
+          }
+        }
+        return { ok: false, fingerprint: '', error: '' };
+      } catch (_e) {
+        return { ok: false, fingerprint: '', error: '' };
+      } finally {
+        req.destroy();
       }
-      return { ok: false, fingerprint: '', error: '' };
-    } catch (_e) {
-      return { ok: false, fingerprint: '', error: '' };
-    } finally {
-      req.destroy();
+    };
+
+    const strictRes = await tryPing(false);
+    if (strictRes.ok) return strictRes;
+    // If a pinned cert exists and strict ping failed, probe unauthenticated /api/ping to distinguish
+    // "server offline" from "server online with rotated certificate" so the UI can offer two-step re-trust.
+    if (MacFileClient.hasPinnedCert(host)) {
+      return await tryPing(true);
     }
+    return strictRes;
   }
 
   static async ping(host: string, port?: number): Promise<boolean> {
