@@ -38,6 +38,8 @@ export class VoiceInputController {
   private endedSent: boolean = false;
   private cbs: VoiceCallbacks | null = null;
   private activeOpts: VoiceStartOptions = {};
+  private startTiers: speechRecognizer.StartParams[] = [];
+  private pendingTier: number = -1;
 
   isListening(): boolean {
     return this.listening;
@@ -119,9 +121,18 @@ export class VoiceInputController {
     const b = seg.trim();
     if (!a) return b;
     if (!b) return a;
-    // Handle cumulative/revised callbacks without eating legitimate repeated words across clauses
+    // Handle cumulative/revised callbacks without eating legitimate repeated words
     if (b.startsWith(a)) return b;
     if (a.endsWith(b)) return a;
+    return `${a}${b}`;
+  }
+
+  private appendClause(base: string, seg: string): string {
+    const a = base.trim();
+    const b = seg.trim();
+    if (!a) return b;
+    if (!b) return a;
+    if (b.startsWith(a)) return b;
     return `${a}${b}`;
   }
 
@@ -154,11 +165,15 @@ export class VoiceInputController {
         '分号': '；',
         '空格': ' '
       };
+      const pKeys = Object.keys(punctMap).sort((a: string, b: string) => b.length - a.length);
       txt = txt.replace(
-        /(^|[\s，,。？！：；])(换行|逗号|句号|问号|感叹号|冒号|分号|空格)(?=$|[\s，,。？！：；])/g,
-        (_m: string, pre: string, cmd: string): string => {
-          const sym = punctMap[cmd];
-          return sym ? `${pre.trim()}${sym}` : `${pre}${cmd}`;
+        /(^|[\s，,。？！：；])((?:(?:换行|逗号|句号|问号|感叹号|冒号|分号|空格))+(?=$|[\s，,。？！：；]))/g,
+        (_m: string, pre: string, run: string): string => {
+          let converted = run;
+          for (let i = 0; i < pKeys.length; i++) {
+            converted = converted.split(pKeys[i]).join(punctMap[pKeys[i]]);
+          }
+          return `${pre.trim()}${converted}`;
         }
       );
     }
@@ -204,6 +219,7 @@ export class VoiceInputController {
 
     const listener: speechRecognizer.RecognitionListener = {
       onStart: (_sid: string, _msg: string) => {
+        this.pendingTier = -1;
         this.listening = true;
         if (this.cbs) this.cbs.onStart();
       },
@@ -227,7 +243,7 @@ export class VoiceInputController {
         }
         if (result && result.isFinal) {
           if (txt.length > 0) {
-            this.committedText = this.mergeText(this.committedText, txt);
+            this.committedText = this.appendClause(this.committedText, txt);
             this.currentPartial = '';
             if (this.cbs) this.cbs.onPartial(this.committedText);
           }
@@ -252,6 +268,19 @@ export class VoiceInputController {
         this.notifyEnd();
       },
       onError: (_sid: string, code: number, msg: string) => {
+        if (this.listening && this.pendingTier >= 0 && this.pendingTier < this.startTiers.length - 1) {
+          let retried = false;
+          while (this.pendingTier + 1 < this.startTiers.length) {
+            this.pendingTier += 1;
+            try {
+              eng.startListening(this.startTiers[this.pendingTier]);
+              retried = true;
+              break;
+            } catch (_retryErr) {}
+          }
+          if (retried) return;
+        }
+        this.pendingTier = -1;
         this.listening = false;
         const merged = this.mergeText(this.committedText, this.currentPartial);
         if (!this.finalSent && merged.length > 0 && this.cbs) {
@@ -308,16 +337,20 @@ export class VoiceInputController {
 
     try {
       eng.setListener(listener);
+      this.startTiers = [buildStartParams(0), buildStartParams(1), buildStartParams(2)];
+      this.pendingTier = -1;
       let started = false;
-      for (let tier = 0; tier <= 2 && !started; tier++) {
+      while (this.pendingTier + 1 < this.startTiers.length) {
+        this.pendingTier += 1;
         try {
-          eng.startListening(buildStartParams(tier));
+          eng.startListening(this.startTiers[this.pendingTier]);
           started = true;
-        } catch (_tierErr) {
-          if (tier === 2) {
-            throw new Error('startListening failed');
-          }
-        }
+          break;
+        } catch (_tierErr) {}
+      }
+      if (!started) {
+        this.pendingTier = -1;
+        throw new Error('startListening failed');
       }
       this.listening = true;
       cbs.onStart();
@@ -330,6 +363,7 @@ export class VoiceInputController {
 
   stop(): void {
     if (!this.listening) return;
+    this.pendingTier = -1;
     this.listening = false;
     try {
       if (this.engine && this.sessionId) {
@@ -341,6 +375,7 @@ export class VoiceInputController {
   }
 
   cancel(): void {
+    this.pendingTier = -1;
     this.listening = false;
     try {
       if (this.engine && this.sessionId) {

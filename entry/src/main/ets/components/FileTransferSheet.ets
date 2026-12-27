@@ -75,6 +75,7 @@ export struct FileTransferSheet {
   onPullLanClipboard: () => void = () => {};
   onPushLanClipboard: () => void = () => {};
   onClearHistory: () => void = () => {};
+  onToast: (msg: string) => void = () => {};
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
@@ -419,10 +420,16 @@ export struct FileTransferSheet {
                   .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
                   .backgroundColor('#1D4ED8').fontColor('#FFFFFF')
                   .onClick(() => this.onPullLanClipboard())
-                Button('发剪贴板')
-                  .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
-                  .backgroundColor('#047857').fontColor('#FFFFFF')
-                  .onClick(() => this.onPushLanClipboard())
+                PasteButton({ text: PasteDescription.PASTE })
+                  .fontSize(12).height(30)
+                  .backgroundColor('#047857')
+                  .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+                    if (result === PasteButtonOnClickResult.SUCCESS) {
+                      this.onPushLanClipboard();
+                    } else {
+                      this.onToast('未获剪贴板权限');
+                    }
+                  })
                 Button(this.showHistory ? '返回目录' : `历史(${this.transferHistory.length})`)
                   .fontSize(11).height(26).padding({ left: 9, right: 9 }).borderRadius(13)
                   .backgroundColor(this.showHistory ? '#7C3AED' : '#374151').fontColor('#FFFFFF')

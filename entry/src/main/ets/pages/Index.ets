@@ -1817,13 +1817,28 @@ struct Index {
     if (this.panY < -maxPanY) this.panY = -maxPanY;
   }
 
+  private panMarginX(): number {
+    return Math.min(56, this.screenW * 0.14);
+  }
+
+  private panBottomSafe(): number {
+    return this.activeBottomInset() + (this.kbDockMode === 1 ? 66 : 24) + 28;
+  }
+
+  private panMinY(): number {
+    const topSafe = (this.showTopBar ? 52 : 16) + 28;
+    return Math.min(topSafe, this.screenH * 0.35);
+  }
+
+  private panMaxY(minY: number): number {
+    return Math.max(minY + 40, this.screenH - this.panBottomSafe());
+  }
+
   private followCursorWithPan(): void {
     if (this.zoomScale <= 1.02 || this.screenW <= 0 || this.screenH <= 0) return;
-    const marginX = Math.min(56, this.screenW * 0.14);
-    const topSafe = (this.showTopBar ? 52 : 16) + 28;
-    const bottomSafe = this.activeBottomInset() + (this.kbDockMode === 1 ? 66 : 24) + 28;
-    const minY = Math.min(topSafe, this.screenH * 0.35);
-    const maxY = Math.max(minY + 40, this.screenH - bottomSafe);
+    const marginX = this.panMarginX();
+    const minY = this.panMinY();
+    const maxY = this.panMaxY(minY);
     const sx = this.cursorScreenX();
     const sy = this.cursorScreenY();
     let changed = false;
@@ -1865,11 +1880,13 @@ struct Index {
       this.edgeScrollTick++;
       const sx = this.cursorScreenX();
       const sy = this.cursorScreenY();
-      const edgeX = Math.min(48, this.screenW * 0.12);
-      const topSafe = (this.showTopBar ? 52 : 16) + 24;
-      const bottomSafe = this.activeBottomInset() + (this.kbDockMode === 1 ? 66 : 24) + 24;
-      const minY = Math.min(topSafe, this.screenH * 0.32);
-      const maxY = Math.max(minY + 40, this.screenH - bottomSafe);
+      // Align edge triggers with followCursorWithPan's safe margins (+ hysteresis) so holding near an edge actually pans
+      const marginX = this.panMarginX();
+      const minY = this.panMinY();
+      const maxY = this.panMaxY(minY);
+      const edgeX = marginX + 6;
+      const edgeTop = minY + 4;
+      const edgeBottom = maxY - 4;
 
       // A. Continuous zoomed viewport pan while holding at edge
       if (this.zoomScale > 1.02) {
@@ -1881,9 +1898,9 @@ struct Index {
         } else if (sx > this.screenW - edgeX) {
           panDx = -step;
         }
-        if (sy < minY) {
+        if (sy < edgeTop) {
           panDy = step;
-        } else if (sy > maxY) {
+        } else if (sy > edgeBottom) {
           panDy = -step;
         }
         if (panDx !== 0 || panDy !== 0) {
@@ -1910,13 +1927,13 @@ struct Index {
         }
       }
 
-      // B. Remote page vertical auto-scroll while dragging near top/bottom edge
+      // B. Remote page vertical auto-scroll while dragging near top/bottom screen edge
       const isDragging = this.touchDragging || this.directButtonDown || this.vMouseDragLock;
       if (isDragging && (this.edgeScrollTick % 2 === 0)) {
-        if (this.cursorY <= 0.08 || sy < minY) {
+        if (sy < edgeTop) {
           this.emitScroll(0, 1);
           macshare.sendPointer(this.cursorX, this.cursorY, 1);
-        } else if (this.cursorY >= 0.92 || sy > maxY) {
+        } else if (sy > edgeBottom) {
           this.emitScroll(0, -1);
           macshare.sendPointer(this.cursorX, this.cursorY, 1);
         }
@@ -1981,7 +1998,7 @@ struct Index {
   }
 
   private handleTwoFingerTapComplete(now: number): void {
-    if ((now - this.lastTwoFingerTapMs) < 320) {
+    if (this.lastTwoFingerTapMs > 0 && (now - this.lastTwoFingerTapMs) < 350) {
       this.clearTwoFingerRightTimer();
       this.lastTwoFingerTapMs = 0;
       this.triggerHaptic();
@@ -1994,31 +2011,28 @@ struct Index {
       this.clearTwoFingerRightTimer();
       this.twoFingerRightTimer = setTimeout(() => {
         this.twoFingerRightTimer = -1;
+        this.lastTwoFingerTapMs = 0;
         if (!this.readOnly && this.connected) {
           macshare.clickAtCursor(2);
         }
-      }, 280);
+      }, 380);
     }
   }
 
   private handleThreeFingerMove(px: number, py: number): void {
-    if (this.threeFingerSwipeFired) return;
+    if (this.threeFingerSwipeFired || this.activeSessionKind !== 'mac') return;
     const dxTotal = px - this.threeFingerStartX;
     const dyTotal = py - this.threeFingerStartY;
     if (dyTotal < -55 && Math.abs(dyTotal) > Math.abs(dxTotal) * 1.3) {
       this.threeFingerSwipeFired = true;
       this.triggerHaptic();
-      if (this.activeSessionKind === 'mac') {
-        macshare.sendKeyTap(0xFF52, 4);
-        this.showToast('调度中心');
-      }
+      macshare.sendKeyTap(0xFF52, 4);
+      this.showToast('调度中心');
     } else if (Math.abs(dxTotal) > 65 && Math.abs(dxTotal) > Math.abs(dyTotal) * 1.3) {
       this.threeFingerSwipeFired = true;
       this.triggerHaptic();
-      if (this.activeSessionKind === 'mac') {
-        macshare.sendKeyTap(dxTotal > 0 ? 0xFF51 : 0xFF53, 4);
-        this.showToast('切换桌面');
-      }
+      macshare.sendKeyTap(dxTotal > 0 ? 0xFF51 : 0xFF53, 4);
+      this.showToast('切换桌面');
     }
   }
 
@@ -2458,6 +2472,7 @@ struct Index {
         this.showTopBar = true;
         this.showKeyboardBar = false;
         this.fps = 0;
+        this.fpsHistory = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         if (this.shouldAutoReconnect && this.pageVisible && this.reconnectAttempts < this.maxReconnectAttempts) {
           const nextTry = this.reconnectAttempts + 1;
           this.showToast(`网络未就绪，1.5 秒后自动重试 (${nextTry}/${this.maxReconnectAttempts})...`, 2000);
@@ -3683,6 +3698,7 @@ struct Index {
     this.panX = 0;
     this.panY = 0;
     this.fps = 0;
+    this.fpsHistory = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     this.bgMacAlive = false;
     this.bgRdpAlive = false;
     this.statsText = '已断开连接';

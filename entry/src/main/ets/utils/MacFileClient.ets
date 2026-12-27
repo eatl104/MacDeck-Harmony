@@ -341,9 +341,17 @@ export class MacFileClient {
         if (res.responseCode === 200 && typeof res.result === 'string') {
           const parsed = JSON.parse(res.result) as PingResponse;
           if (parsed.ok === true) {
+            let fp = parsed.fingerprint ? parsed.fingerprint : '';
+            if (!skipTls && MacFileClient.hasPinnedCert(host)) {
+              try {
+                const pem = fileIo.readTextSync(MacFileClient.caPathFor(host));
+                const localFp = await MacFileClient.computePemSha256(pem);
+                if (localFp) fp = localFp;
+              } catch (_e2) {}
+            }
             return {
               ok: true,
-              fingerprint: parsed.fingerprint ? parsed.fingerprint : '',
+              fingerprint: fp,
               error: skipTls ? 'CERT_MISMATCH' : ''
             };
           }
