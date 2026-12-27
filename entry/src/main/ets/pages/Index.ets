@@ -8,7 +8,7 @@ import { mdns } from '@kit.NetworkKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { SecureVault } from '../utils/SecureVault';
-import { VoiceInputController } from '../utils/VoiceInput';
+import { VoiceInputController, VoiceStartOptions } from '../utils/VoiceInput';
 import { MacCertPinResult, MacFileClient, MacInboxItem, MacTransferRecord } from '../utils/MacFileClient';
 import { IncomingShareItem } from '../entryability/EntryAbility';
 import {
@@ -171,6 +171,11 @@ struct Index {
   @State kbTab: number = 0; // 0=快捷输入, 1=Mac全键盘, 2=功能键
   @State kbDockMode: number = 0; // 0=右边缘贴边把手, 1=底部磨砂悬浮胶囊条, 2=完整3模式键盘
   @State showVoiceBar: boolean = false; // 悬浮胶囊上方的实时语音字幕条
+  @State voiceAutoSend: boolean = false;
+  @State voicePostProcess: boolean = true;
+  @State voicePunctCmd: boolean = true;
+  @State voiceCustomHotwords: string = '';
+  @State voiceCorrectionDict: string = '';
   @State showQuickTypeBar: boolean = false; // 悬浮胶囊上方的快捷打字输入条
   @State showVirtualMouse: boolean = false; // 向日葵风屏幕虚拟鼠标（左键/滚轮/右键/拖拽锁）
   @State vMouseX: number = 220;
@@ -804,6 +809,11 @@ struct Index {
       }
       this.sshFontSize = this.pref.getSync('sshFontSize', 13) as number;
       this.autoHideTopBar = this.pref.getSync('autoHideTopBar', false) as boolean;
+      this.voiceAutoSend = this.pref.getSync('voiceAutoSend', false) as boolean;
+      this.voicePostProcess = this.pref.getSync('voicePostProcess', true) as boolean;
+      this.voicePunctCmd = this.pref.getSync('voicePunctCmd', true) as boolean;
+      this.voiceCustomHotwords = this.pref.getSync('voiceCustomHotwords', '') as string;
+      this.voiceCorrectionDict = this.pref.getSync('voiceCorrectionDict', '') as string;
       const rawHist = this.pref.getSync('transferHistory', '[]') as string;
       try {
         const parsedHist = JSON.parse(rawHist) as MacTransferRecord[];
@@ -913,6 +923,11 @@ struct Index {
       this.pref.putSync('sshHosts', JSON.stringify(this.sshHosts));
       this.pref.putSync('sshFontSize', this.sshFontSize);
       this.pref.putSync('autoHideTopBar', this.autoHideTopBar);
+      this.pref.putSync('voiceAutoSend', this.voiceAutoSend);
+      this.pref.putSync('voicePostProcess', this.voicePostProcess);
+      this.pref.putSync('voicePunctCmd', this.voicePunctCmd);
+      this.pref.putSync('voiceCustomHotwords', this.voiceCustomHotwords);
+      this.pref.putSync('voiceCorrectionDict', this.voiceCorrectionDict);
       this.pref.putSync('transferHistory', JSON.stringify(this.transferHistory.slice(0, 30)));
       this.pref.putSync('macFsPorts', JSON.stringify(MacFileClient.exportHostPorts()));
       this.pref.flush();
@@ -3480,6 +3495,57 @@ struct Index {
     this.restoreVoiceAudioMute();
   }
 
+  private buildSessionHotwords(): string[] {
+    const words: string[] = [];
+    // 1. User custom hotwords (highest priority)
+    if (this.voiceCustomHotwords.trim().length > 0) {
+      const parts = this.voiceCustomHotwords.split(/[,，、;\n\s]+/);
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i].trim().length >= 2) words.push(parts[i].trim());
+      }
+    }
+    // 2. Saved host aliases & usernames
+    for (let i = 0; i < this.recentHosts.length; i++) {
+      if (this.recentHosts[i].alias) words.push(this.recentHosts[i].alias!);
+      if (this.recentHosts[i].username) words.push(this.recentHosts[i].username);
+    }
+    for (let i = 0; i < this.rdpHosts.length; i++) {
+      if (this.rdpHosts[i].alias) words.push(this.rdpHosts[i].alias!);
+      if (this.rdpHosts[i].username) words.push(this.rdpHosts[i].username);
+    }
+    for (let i = 0; i < this.sshHosts.length; i++) {
+      if (this.sshHosts[i].alias) words.push(this.sshHosts[i].alias!);
+      if (this.sshHosts[i].username) words.push(this.sshHosts[i].username);
+    }
+    // 3. Recent transferred filenames (stem)
+    for (let i = 0; i < Math.min(12, this.transferHistory.length); i++) {
+      const name = this.transferHistory[i].name;
+      const dot = name.lastIndexOf('.');
+      const stem = dot > 1 ? name.substring(0, dot) : name;
+      if (stem.length >= 2 && stem.length <= 20) words.push(stem);
+    }
+    return words;
+  }
+
+  private parseVoiceCorrectionDict(): Record<string, string> {
+    const dict: Record<string, string> = {};
+    const raw = this.voiceCorrectionDict.trim();
+    if (!raw) return dict;
+    const entries = raw.split(/[,，;\n]+/);
+    for (let i = 0; i < entries.length; i++) {
+      const seg = entries[i].trim();
+      const sep = seg.indexOf('=') >= 0 ? '=' : (seg.indexOf('->') >= 0 ? '->' : '');
+      if (!sep) continue;
+      const idx = seg.indexOf(sep);
+      const wrong = seg.substring(0, idx).trim();
+      const right = seg.substring(idx + sep.length).trim();
+      if (wrong.length > 0 && right.length > 0) {
+        dict[wrong] = right;
+      }
+    }
+    return dict;
+  }
+
   private toggleDirectVoiceInput(): void {
     if (this.readOnly) {
       this.showToast('当前为只读模式');
@@ -3500,6 +3566,12 @@ struct Index {
     this.voiceLiveText = '';
     this.showQuickTypeBar = false;
     this.showVoiceBar = true;
+    const voiceOpts: VoiceStartOptions = {
+      sessionHotwords: this.buildSessionHotwords(),
+      enablePostProcess: this.voicePostProcess,
+      enableVoicePunct: this.voicePunctCmd,
+      correctionDict: this.parseVoiceCorrectionDict()
+    };
     this.voiceInput.start(ctx, {
       onStart: () => {
         this.voiceListening = true;
@@ -3511,8 +3583,15 @@ struct Index {
       onFinal: (txt: string) => {
         this.voiceLiveText = txt;
         if (txt.length > 0 && this.connected && !this.readOnly) {
-          macshare.sendText(txt);
-          this.showToast(`语音已发送: ${txt}`);
+          if (this.voiceAutoSend) {
+            macshare.sendText(txt);
+            this.showToast(`语音已发送: ${txt}`);
+          } else {
+            this.textDraft = this.textDraft.length > 0 ? `${this.textDraft}${txt}` : txt;
+            this.showVoiceBar = false;
+            this.showQuickTypeBar = true;
+            this.showToast('已填入输入框，核对后点「发送」');
+          }
         }
       },
       onError: (msg: string) => {
@@ -3526,9 +3605,9 @@ struct Index {
             this.showVoiceBar = false;
             this.voiceLiveText = '';
           }
-        }, 600);
+        }, 450);
       }
-    });
+    }, voiceOpts);
   }
 
   private sendDraftText(): void {
@@ -3945,6 +4024,83 @@ struct Index {
             .selectedColor('#0A59F7')
             .onChange((isOn: boolean) => {
               this.enableUdpLog = isOn;
+              this.savePreferences();
+            })
+        }.width('100%')
+      }
+      .width('100%')
+      .padding(16)
+      .borderRadius(20)
+      .backgroundColor('#FFFFFF')
+      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
+
+      // 语音识别优化卡片（热词 / 确认后发送 / 规则后处理 / 纠错词典）
+      Column({ space: 12 }) {
+        Text('语音识别优化')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#111827')
+          .width('100%')
+
+        Row() {
+          Column({ space: 2 }) {
+            Text('说完直接发送').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
+            Text('关闭时先填入输入框核对/编辑，再点发送（推荐）').fontSize(11).fontColor('#6B7280')
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.voiceAutoSend })
+            .selectedColor('#0A59F7')
+            .onChange((isOn: boolean) => {
+              this.voiceAutoSend = isOn;
+              this.savePreferences();
+            })
+        }.width('100%')
+
+        Row() {
+          Column({ space: 2 }) {
+            Text('口头禅过滤与纠错后处理').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
+            Text('自动清理句首“嗯/啊/那个”及重复标点').fontSize(11).fontColor('#6B7280')
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.voicePostProcess })
+            .selectedColor('#0A59F7')
+            .onChange((isOn: boolean) => {
+              this.voicePostProcess = isOn;
+              this.savePreferences();
+            })
+        }.width('100%')
+
+        Row() {
+          Column({ space: 2 }) {
+            Text('语音标点指令').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
+            Text('说出“逗号/句号/问号/换行/空格”自动转符号').fontSize(11).fontColor('#6B7280')
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.voicePunctCmd })
+            .selectedColor('#0A59F7')
+            .onChange((isOn: boolean) => {
+              this.voicePunctCmd = isOn;
+              this.savePreferences();
+            })
+        }.width('100%')
+
+        Column({ space: 4 }) {
+          Text('自定义语音热词（逗号或空格分隔，2~20字）')
+            .fontSize(12).fontColor('#374151').width('100%')
+          TextInput({ placeholder: '例如: MacDeck, 客厅电脑, Kubernetes, 项目名', text: this.voiceCustomHotwords })
+            .height(38).fontSize(13).fontColor('#111827').placeholderColor('#9CA3AF')
+            .backgroundColor('#F3F4F6').borderRadius(10)
+            .onChange((v: string) => {
+              this.voiceCustomHotwords = v;
+              this.savePreferences();
+            })
+        }.width('100%')
+
+        Column({ space: 4 }) {
+          Text('自定义纠错词典（格式: 错词=正词，逗号分隔）')
+            .fontSize(12).fontColor('#374151').width('100%')
+          TextInput({ placeholder: '例如: 麦迪克=MacDeck, 阿迪屁=RDP', text: this.voiceCorrectionDict })
+            .height(38).fontSize(13).fontColor('#111827').placeholderColor('#9CA3AF')
+            .backgroundColor('#F3F4F6').borderRadius(10)
+            .onChange((v: string) => {
+              this.voiceCorrectionDict = v;
               this.savePreferences();
             })
         }.width('100%')
@@ -5427,7 +5583,7 @@ struct Index {
                   .layoutWeight(1)
 
                 if (this.voiceListening) {
-                  Button('说完发送')
+                  Button(this.voiceAutoSend ? '说完发送' : '完成识别')
                     .fontSize(11)
                     .height(28)
                     .padding({ left: 10, right: 10 })
