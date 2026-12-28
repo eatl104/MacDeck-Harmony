@@ -73,6 +73,7 @@ private:
     bool mac_user_muted_ = true;
     VideoCodec active_codec_ = VideoCodec::kHevc;
     std::atomic<bool> background_paused_{false};
+    std::atomic<bool> waiting_for_keyframe_{false};
 
     std::atomic<float> cursor_x_{0.5f};
     std::atomic<float> cursor_y_{0.5f};

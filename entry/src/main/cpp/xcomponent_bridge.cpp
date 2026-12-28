@@ -52,6 +52,8 @@ bool AppController::connect(const ConnectConfig& in_cfg) {
     rdp_client_.set_native_window(nullptr);
 #endif
     active_mode_.store(ActiveDesktopMode::kMac);
+    background_paused_.store(false);
+    waiting_for_keyframe_.store(false);
 #ifdef __OHOS__
     if (native_window_) {
         // Re-bind surface so OH_VideoDecoder cleanly reclaims buffer geometry after RDP RGBA_8888
@@ -90,7 +92,18 @@ bool AppController::connect(const ConnectConfig& in_cfg) {
                 return;
             }
             if (background_paused_.load()) {
+                waiting_for_keyframe_.store(true);
                 return;
+            }
+            if (waiting_for_keyframe_.load()) {
+                if (au.is_codec_config) {
+                    decoder_.push_access_unit(au);
+                    return;
+                }
+                if (!au.is_keyframe) {
+                    return;
+                }
+                waiting_for_keyframe_.store(false);
             }
             if (au.codec != active_codec_) {
                 active_codec_ = au.codec;
@@ -148,6 +161,8 @@ bool AppController::switch_session(ActiveDesktopMode mode) {
         rdp_client_.set_native_window(nullptr);
 #endif
         active_mode_.store(ActiveDesktopMode::kMac);
+        background_paused_.store(false);
+        waiting_for_keyframe_.store(true);
 #ifdef __OHOS__
         if (native_window_) {
             decoder_.stop();
@@ -323,7 +338,9 @@ void AppController::set_background_paused(bool paused) {
 #endif
         if (active_mode_.load() == ActiveDesktopMode::kMac && client_.is_running()) {
             client_.set_audio_muted(mac_user_muted_);
-            client_.request_keyframe();
+            if (waiting_for_keyframe_.load()) {
+                client_.request_keyframe();
+            }
         }
         LOGI("set_background_paused -> false");
     }

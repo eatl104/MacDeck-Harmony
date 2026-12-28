@@ -97,7 +97,7 @@ struct Index {
   private probingHosts: Set<string> = new Set<string>();
   private topBarAutoHideTimer: number = -1;
   private refreshReconnectTimer: number = -1;
-  private isRefreshingReconnect: boolean = false;
+  @State isRefreshingReconnect: boolean = false;
   private prefSaveTimer: number = -1;
   @State showPanel: boolean = false; // 会话中弹出设置弹窗
   @State homeTab: number = 0; // 0=远程主机首页, 1=设置页
@@ -497,13 +497,12 @@ struct Index {
       if (!this.connected || this.sshActive || this.activeSessionKind !== 'mac') return;
       if (!this.useVirtualDisplay || !this.autoRotateVirtualDisplay) return;
       if (!this.pageVisible || this.refreshingQuality) return;
-      if (!this.host.trim() || !this.username.trim()) return;
-      if (this.screenW > 0 && this.screenH > 0) {
-        this.videoAspect = this.screenW / this.screenH;
-      }
-      this.logConnection(`横竖屏切换，自动适配 Mac 虚拟屏 (${Math.round(this.screenW)}x${Math.round(this.screenH)})`);
-      this.showToast('屏幕方向已变化，正在适配 Mac 虚拟屏...', 2000);
-      this.scheduleQualityReconnect();
+      if (this.screenW <= 0 || this.screenH <= 0) return;
+      const newAspect = this.screenW / this.screenH;
+      if (Math.abs(newAspect - this.videoAspect) < 0.12) return;
+      // Seamless in-place resize: updating videoAspect triggers XComponent on_surface_changed -> 0x1d resize (no disconnect flash)
+      this.videoAspect = newAspect;
+      this.logConnection(`横竖屏切换，无缝适配 Mac 虚拟屏 (${Math.round(this.screenW)}x${Math.round(this.screenH)})`);
     }, 450);
   }
 
@@ -5664,11 +5663,14 @@ struct Index {
         if (!isNaN(rx)) this.rootGlobalX = rx;
         if (!isNaN(ry)) this.rootGlobalY = ry;
         if (sw > 0 && sh > 0) {
+          this.screenW = sw;
+          this.screenH = sh;
+          if (!this.pageVisible) {
+            return;
+          }
           const isLand = sw > sh;
           const orientChanged = this.lastOrientationLandscape !== null && this.lastOrientationLandscape !== isLand;
           this.lastOrientationLandscape = isLand;
-          this.screenW = sw;
-          this.screenH = sh;
           if (!this.connected && this.useVirtualDisplay) {
             this.videoAspect = sw / sh;
           } else if (orientChanged && this.connected && !this.sshActive &&
@@ -5889,8 +5891,8 @@ struct Index {
         .hitTestBehavior(HitTestMode.Transparent)
       }
 
-      // 未连接屏幕共享且未开启 SSH：浅色现代「远程主机 / 设置」首页
-      if (!this.connected && !this.sshActive) {
+      // 未连接屏幕共享且未开启 SSH：浅色现代「远程主机 / 设置」首页（无缝重连过渡期不闪白首页）
+      if (!this.connected && !this.sshActive && !this.isRefreshingReconnect) {
         this.HomeOverlay()
       }
 
