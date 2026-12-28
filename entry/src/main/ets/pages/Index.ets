@@ -35,6 +35,7 @@ import { SessionSwitcherSheet } from '../components/SessionSwitcherSheet';
 import { FileTransferSheet } from '../components/FileTransferSheet';
 import { VirtualMouseOverlay } from '../components/VirtualMouseOverlay';
 import { GestureGuideModal } from '../components/GestureGuideModal';
+import { SettingsView } from '../components/SettingsView';
 
 const PREF_NAME = 'macshare_prefs';
 const MOVE_THROTTLE_MS = 16; // ~60Hz pointer move cap
@@ -213,6 +214,9 @@ struct Index {
   @State gestureTwoFingerTap: boolean = true;
   @State gestureThreeFinger: boolean = true;
   @State autoQuality: boolean = true;
+  @State autoRotateVirtualDisplay: boolean = true;
+  private lastOrientationLandscape: boolean | null = null;
+  private rotateRenegTimer: number = -1;
   private lowFpsSamples: number = 0;
   private refreshingQuality: boolean = false;
   private lastQualityPacketGaps: number = -1;
@@ -365,6 +369,7 @@ struct Index {
     try { macshare.setBackgroundPaused(true); } catch (_eBg) {}
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
+    this.clearRotateRenegTimer();
     this.stopEdgeAutoScroll();
   }
 
@@ -466,6 +471,30 @@ struct Index {
     }
     this.isRefreshingReconnect = false;
     this.refreshingQuality = false;
+  }
+
+  private clearRotateRenegTimer(): void {
+    if (this.rotateRenegTimer !== -1) {
+      clearTimeout(this.rotateRenegTimer);
+      this.rotateRenegTimer = -1;
+    }
+  }
+
+  private scheduleRotateRenegotiate(): void {
+    this.clearRotateRenegTimer();
+    this.rotateRenegTimer = setTimeout(() => {
+      this.rotateRenegTimer = -1;
+      if (!this.connected || this.sshActive || this.activeSessionKind !== 'mac') return;
+      if (!this.useVirtualDisplay || !this.autoRotateVirtualDisplay) return;
+      if (!this.pageVisible || this.refreshingQuality) return;
+      if (!this.host.trim() || !this.username.trim()) return;
+      if (this.screenW > 0 && this.screenH > 0) {
+        this.videoAspect = this.screenW / this.screenH;
+      }
+      this.logConnection(`横竖屏切换，自动适配 Mac 虚拟屏 (${Math.round(this.screenW)}x${Math.round(this.screenH)})`);
+      this.showToast('屏幕方向已变化，正在适配 Mac 虚拟屏...', 2000);
+      this.scheduleQualityReconnect();
+    }, 450);
   }
 
   private applyImmersiveBar(immersive: boolean): void {
@@ -798,6 +827,7 @@ struct Index {
     }
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
+    this.clearRotateRenegTimer();
     this.clearTopBarAutoHide();
     this.clearLongPressTimer();
     this.clearTwoFingerRightTimer();
@@ -1004,6 +1034,7 @@ struct Index {
       this.gestureTwoFingerTap = this.pref.getSync('gestureTwoFingerTap', true) as boolean;
       this.gestureThreeFinger = this.pref.getSync('gestureThreeFinger', true) as boolean;
       this.autoQuality = this.pref.getSync('autoQuality', true) as boolean;
+      this.autoRotateVirtualDisplay = this.pref.getSync('autoRotateVirtualDisplay', true) as boolean;
       this.clipboardAutoPull = this.pref.getSync('clipboardAutoPull', false) as boolean;
       const rawVoiceHist = this.pref.getSync('voiceHistory', '[]') as string;
       try {
@@ -1143,6 +1174,7 @@ struct Index {
       this.pref.putSync('gestureTwoFingerTap', this.gestureTwoFingerTap);
       this.pref.putSync('gestureThreeFinger', this.gestureThreeFinger);
       this.pref.putSync('autoQuality', this.autoQuality);
+      this.pref.putSync('autoRotateVirtualDisplay', this.autoRotateVirtualDisplay);
       this.pref.putSync('clipboardAutoPull', this.clipboardAutoPull);
       this.pref.putSync('connectionLog', JSON.stringify(this.connectionLog.slice(0, 30)));
       this.pref.putSync('transferHistory', JSON.stringify(this.transferHistory.slice(0, 30)));
@@ -3210,7 +3242,7 @@ struct Index {
       return;
     }
     const fpText = parsed.fp ? parsed.fp : '未提供（将首次信任服务器证书）';
-    AlertDialog.show({
+    this.getUIContext().showAlertDialog({
       title: '确认配对连接',
       message: `外部链接请求配对：\n主机: ${parsed.host}:${parsed.port}\n系统: ${parsed.os || '未知'}\n证书指纹: ${fpText}\n\n确认后才会写入并连接，是否继续？`,
       primaryButton: {
@@ -4065,6 +4097,7 @@ struct Index {
     this.shouldAutoReconnect = false;
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
+    this.clearRotateRenegTimer();
     this.reconnectAttempts = 0;
     this.isAutoReconnecting = false;
     this.lastRdpPassword = '';
@@ -4516,578 +4549,60 @@ struct Index {
     return (unzoomedY - cy) * this.zoomScale + cy + this.panY;
   }
 
-  // 共用浅色分组设置卡片（用于「设置」Tab 与会话中「设置」弹窗）
+  // 共用浅色分组设置卡片（已拆分至 SettingsView 独立组件）
   @Builder
   SettingsCards() {
-    Column({ space: 14 }) {
-      // 卡片 1: 显示与音频
-      Column({ space: 12 }) {
-        Text('显示与音频')
-          .fontSize(15)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .width('100%')
-
-        Column({ space: 6 }) {
-          Text('默认显示模式').fontSize(12).fontColor('#6B7280').width('100%')
-          Row({ space: 8 }) {
-            Button('虚拟屏 (自适应+声音)')
-              .fontSize(12).height(34).layoutWeight(1)
-              .borderRadius(17)
-              .fontColor(this.useVirtualDisplay ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.useVirtualDisplay ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => {
-                this.useVirtualDisplay = true;
-                if (!this.connected && this.screenW > 0 && this.screenH > 0) {
-                  this.videoAspect = this.screenW / this.screenH;
-                }
-                this.savePreferences();
-              })
-            Button('Mac 物理屏')
-              .fontSize(12).height(34).layoutWeight(1)
-              .borderRadius(17)
-              .fontColor(!this.useVirtualDisplay ? '#FFFFFF' : '#374151')
-              .backgroundColor(!this.useVirtualDisplay ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.useVirtualDisplay = false; this.savePreferences(); })
-          }.width('100%')
-        }.width('100%')
-
-        Column({ space: 6 }) {
-          Text('视频编码').fontSize(12).fontColor('#6B7280').width('100%')
-          Row({ space: 8 }) {
-            Button('HEVC 4:2:0')
-              .fontSize(12).height(34).layoutWeight(1)
-              .borderRadius(17)
-              .fontColor(this.codec === 'hevc' ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.codec === 'hevc' ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.codec = 'hevc'; this.savePreferences(); })
-            Button('H.264 4:2:0')
-              .fontSize(12).height(34).layoutWeight(1)
-              .borderRadius(17)
-              .fontColor(this.codec === 'avc' ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.codec === 'avc' ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.codec = 'avc'; this.savePreferences(); })
-          }.width('100%')
-        }.width('100%')
-
-        Column({ space: 6 }) {
-          Text('渲染清晰度').fontSize(12).fontColor('#6B7280').width('100%')
-          Row({ space: 8 }) {
-            Button('0.5x 省流')
-              .fontSize(12).height(34).layoutWeight(1)
-              .borderRadius(17)
-              .fontColor(this.renderScale === 0.5 ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.renderScale === 0.5 ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.renderScale = 0.5; this.savePreferences(); })
-            Button('0.75x 清晰')
-              .fontSize(12).height(34).layoutWeight(1)
-              .borderRadius(17)
-              .fontColor(this.renderScale === 0.75 ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.renderScale === 0.75 ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.renderScale = 0.75; this.savePreferences(); })
-            Button('1.0x 原生')
-              .fontSize(12).height(34).layoutWeight(1)
-              .borderRadius(17)
-              .fontColor(this.renderScale === 1.0 ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.renderScale === 1.0 ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.renderScale = 1.0; this.savePreferences(); })
-          }.width('100%')
-        }.width('100%')
-
-        Divider().color('#F3F4F6')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('音频传输').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('AAC-ELD 48kHz 立体声低延迟音频').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.enableAudio })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.enableAudio = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('连接时默认静音').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('进入画面后可随时点顶部 🔇 开启声音').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.defaultMuted })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.defaultMuted = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-      }
-      .width('100%')
-      .padding(16)
-      .borderRadius(20)
-      .backgroundColor('#FFFFFF')
-      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
-
-      // 卡片 2: 输入与滚轮
-      Column({ space: 12 }) {
-        Text('输入与滚轮')
-          .fontSize(15)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('只读连接').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('禁止键盘、鼠标与触控输入，防止误操作').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.readOnly })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.readOnly = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('双指捏合缩放画面').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('局部放大 Mac 屏幕细节（1.0x~3.0x）').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.enablePinchZoom })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.enablePinchZoom = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('触觉震动反馈').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('虚拟键盘按键与长按右键时轻震动提示').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.enableHaptics })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.enableHaptics = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('反转滚轮方向').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('切换自然滚动与传统滚动方向').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.reverseScroll })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.reverseScroll = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Divider().color('#F3F4F6')
-
-        Column({ space: 4 }) {
-          Row() {
-            Text('触控板速度').fontSize(13).fontColor('#111827').fontWeight(FontWeight.Medium).layoutWeight(1)
-            Text(`${Math.round(this.trackpadSpeedPct)}%`)
-              .fontSize(13).fontColor('#0A59F7').fontWeight(FontWeight.Medium)
-          }.width('100%')
-          Slider({ value: this.trackpadSpeedPct, min: 50, max: 300, step: 10 })
-            .selectedColor('#0A59F7')
-            .width('100%')
-            .onChange((v: number) => {
-              this.trackpadSpeedPct = Math.round(v);
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Column({ space: 6 }) {
-          Row() {
-            Text('滚轮速度').fontSize(13).fontColor('#111827').fontWeight(FontWeight.Medium).layoutWeight(1)
-            Text(`${Math.round(this.scrollSpeedPct)}%`)
-              .fontSize(13).fontColor('#0A59F7').fontWeight(FontWeight.Medium)
-          }.width('100%')
-          Slider({ value: this.scrollSpeedPct, min: 50, max: 2000, step: 50 })
-            .selectedColor('#0A59F7')
-            .width('100%')
-            .onChange((v: number) => {
-              this.scrollSpeedPct = Math.round(v);
-              this.savePreferences();
-            })
-          Row({ space: 6 }) {
-            Button('500%').fontSize(11).height(30).layoutWeight(1).borderRadius(15)
-              .fontColor(this.scrollSpeedPct === 500 ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.scrollSpeedPct === 500 ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.scrollSpeedPct = 500; this.savePreferences(); })
-            Button('1000%').fontSize(11).height(30).layoutWeight(1).borderRadius(15)
-              .fontColor(this.scrollSpeedPct === 1000 ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.scrollSpeedPct === 1000 ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.scrollSpeedPct = 1000; this.savePreferences(); })
-            Button('1500%').fontSize(11).height(30).layoutWeight(1).borderRadius(15)
-              .fontColor(this.scrollSpeedPct === 1500 ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.scrollSpeedPct === 1500 ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.scrollSpeedPct = 1500; this.savePreferences(); })
-            Button('2000%').fontSize(11).height(30).layoutWeight(1).borderRadius(15)
-              .fontColor(this.scrollSpeedPct === 2000 ? '#FFFFFF' : '#374151')
-              .backgroundColor(this.scrollSpeedPct === 2000 ? '#0A59F7' : '#F3F4F6')
-              .onClick(() => { this.scrollSpeedPct = 2000; this.savePreferences(); })
-          }.width('100%')
-        }.width('100%')
-      }
-      .width('100%')
-      .padding(16)
-      .borderRadius(20)
-      .backgroundColor('#FFFFFF')
-      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
-
-      // 卡片 3: 性能与诊断
-      Column({ space: 12 }) {
-        Text('性能与诊断')
-          .fontSize(15)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('显示性能监视看板').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('顶部栏显示编码、分辨率、帧率与丢包').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.showStatsHud })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.showStatsHud = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('UDP 调试日志').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('发送内部调试日志到 Mac:15909（日常建议关闭）').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.enableUdpLog })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.enableUdpLog = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-      }
-      .width('100%')
-      .padding(16)
-      .borderRadius(20)
-      .backgroundColor('#FFFFFF')
-      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
-
-      // 语音识别优化卡片（热词 / 确认后发送 / 规则后处理 / 纠错词典）
-      Column({ space: 12 }) {
-        Text('语音识别优化')
-          .fontSize(15)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('说完直接发送').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('关闭时先填入输入框核对/编辑，再点发送（推荐）').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.voiceAutoSend })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.voiceAutoSend = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('口头禅过滤与纠错后处理').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('自动清理句首“嗯/啊/那个”及重复标点').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.voicePostProcess })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.voicePostProcess = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('语音标点指令').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('说出“逗号/句号/问号/换行/空格”自动转符号').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.voicePunctCmd })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.voicePunctCmd = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Column({ space: 4 }) {
-          Text('自定义语音热词（中英文/数字，逗号或空格分隔，2~20字）')
-            .fontSize(12).fontColor('#374151').width('100%')
-          TextInput({ placeholder: '例如: MacDeck, 客厅电脑, Kubernetes, 项目名', text: this.voiceCustomHotwords })
-            .height(38).fontSize(13).fontColor('#111827').placeholderColor('#9CA3AF')
-            .backgroundColor('#F3F4F6').borderRadius(10)
-            .onChange((v: string) => {
-              this.voiceCustomHotwords = v;
-              this.scheduleSavePreferences();
-            })
-        }.width('100%')
-
-        Column({ space: 4 }) {
-          Text('自定义纠错词典（格式: 错词=正词，逗号分隔）')
-            .fontSize(12).fontColor('#374151').width('100%')
-          TextInput({ placeholder: '例如: 麦迪克=MacDeck, 阿迪屁=RDP', text: this.voiceCorrectionDict })
-            .height(38).fontSize(13).fontColor('#111827').placeholderColor('#9CA3AF')
-            .backgroundColor('#F3F4F6').borderRadius(10)
-            .onChange((v: string) => {
-              this.voiceCorrectionDict = v;
-              this.scheduleSavePreferences();
-            })
-        }.width('100%')
-
-        if (this.voiceHistory.length > 0) {
-          Column({ space: 4 }) {
-            Text('最近语音结果（点选作为错词，一键加入纠错词典）')
-              .fontSize(12).fontColor('#374151').width('100%')
-            ForEach(this.voiceHistory.slice(0, 5), (vh: string, idx: number) => {
-              Text(vh)
-                .fontSize(12)
-                .fontColor(this.voiceCorrectTarget === vh ? '#0A59F7' : '#374151')
-                .width('100%')
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .padding({ top: 4, bottom: 4 })
-                .borderRadius(6)
-                .backgroundColor(this.voiceCorrectTarget === vh ? '#EFF6FF' : '#F9FAFB')
-                .onClick(() => { this.voiceCorrectTarget = vh; })
-            }, (vh: string, idx: number) => `vh_${idx}_${vh}`)
-            Row({ space: 6 }) {
-              TextInput({ placeholder: '错词', text: this.voiceCorrectTarget })
-                .height(34).fontSize(12).fontColor('#111827').placeholderColor('#9CA3AF')
-                .backgroundColor('#F3F4F6').borderRadius(8).layoutWeight(1)
-                .onChange((v: string) => { this.voiceCorrectTarget = v; })
-              TextInput({ placeholder: '正确写法', text: this.voiceCorrectRight })
-                .height(34).fontSize(12).fontColor('#111827').placeholderColor('#9CA3AF')
-                .backgroundColor('#F3F4F6').borderRadius(8).layoutWeight(1)
-                .onChange((v: string) => { this.voiceCorrectRight = v; })
-              Button('加入')
-                .fontSize(11).height(34).padding({ left: 10, right: 10 }).borderRadius(8)
-                .backgroundColor('#0A59F7').fontColor('#FFFFFF')
-                .onClick(() => {
-                  const w = this.voiceCorrectTarget.trim();
-                  const r = this.voiceCorrectRight.trim();
-                  if (!w || !r) { this.showToast('请填写错词和正确写法'); return; }
-                  const entry = `${w}=${r}`;
-                  const cur = this.voiceCorrectionDict.trim();
-                  this.voiceCorrectionDict = cur ? `${cur}, ${entry}` : entry;
-                  this.voiceCorrectTarget = '';
-                  this.voiceCorrectRight = '';
-                  this.savePreferences();
-                  this.showToast('已加入纠错词典');
-                })
-            }.width('100%')
-          }.width('100%')
+    SettingsView({
+      useVirtualDisplay: $useVirtualDisplay,
+      autoRotateVirtualDisplay: $autoRotateVirtualDisplay,
+      codec: $codec,
+      renderScale: $renderScale,
+      enableAudio: $enableAudio,
+      defaultMuted: $defaultMuted,
+      readOnly: $readOnly,
+      enablePinchZoom: $enablePinchZoom,
+      enableHaptics: $enableHaptics,
+      reverseScroll: $reverseScroll,
+      trackpadSpeedPct: $trackpadSpeedPct,
+      scrollSpeedPct: $scrollSpeedPct,
+      showStatsHud: $showStatsHud,
+      enableUdpLog: $enableUdpLog,
+      voiceAutoSend: $voiceAutoSend,
+      voicePostProcess: $voicePostProcess,
+      voicePunctCmd: $voicePunctCmd,
+      voiceCustomHotwords: $voiceCustomHotwords,
+      voiceCorrectionDict: $voiceCorrectionDict,
+      voiceHistory: this.voiceHistory,
+      voiceCorrectTarget: $voiceCorrectTarget,
+      voiceCorrectRight: $voiceCorrectRight,
+      gestureTwoFingerTap: $gestureTwoFingerTap,
+      gestureThreeFinger: $gestureThreeFinger,
+      autoQuality: $autoQuality,
+      clipboardAutoPull: $clipboardAutoPull,
+      quickSnippetsRaw: $quickSnippetsRaw,
+      customShortcutsRaw: $customShortcutsRaw,
+      connectionLog: $connectionLog,
+      onSavePreferences: () => { this.savePreferences(); },
+      onScheduleSavePreferences: () => { this.scheduleSavePreferences(); },
+      onSelectVirtualDisplay: () => {
+        if (!this.connected && this.screenW > 0 && this.screenH > 0) {
+          this.videoAspect = this.screenW / this.screenH;
         }
-      }
-      .width('100%')
-      .padding(16)
-      .borderRadius(20)
-      .backgroundColor('#FFFFFF')
-      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
-
-      // 手势与快捷增强卡片
-      Column({ space: 12 }) {
-        Text('手势与快捷增强')
-          .fontSize(15)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('双指轻点右键 / 双击顶栏').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('关闭后双指轻点不再触发右键或切换顶栏').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.gestureTwoFingerTap })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.gestureTwoFingerTap = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('三指手势（中键/调度中心/切换桌面）').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('关闭后三指轻点与三指滑动均不触发').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.gestureThreeFinger })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.gestureThreeFinger = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('帧率过低自动降低清晰度').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('仅 Mac 会话：持续低于 8fps 约 5 秒时自动降一档渲染比例并重连').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.autoQuality })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.autoQuality = isOn;
-              this.savePreferences();
-            })
-        }.width('100%')
-
-        Row() {
-          Column({ space: 2 }) {
-            Text('自动同步电脑剪贴板到手机').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('开启后每 4 秒拉取一次远端剪贴板变化并覆盖手机剪贴板（需已连接安全文件服务）').fontSize(11).fontColor('#6B7280')
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.clipboardAutoPull })
-            .selectedColor('#0A59F7')
-            .onChange((isOn: boolean) => {
-              this.clipboardAutoPull = isOn;
-              this.lastSyncedRemoteClip = '';
-              this.savePreferences();
-              this.startClipboardSync();
-            })
-        }.width('100%')
-
-        Column({ space: 4 }) {
-          Text('快捷片段（每行一条：名称|内容，显示在底部胶囊快捷条）')
-            .fontSize(12).fontColor('#374151').width('100%')
-          TextArea({ placeholder: '常用命令|ls -la\n邮箱|name@example.com', text: this.quickSnippetsRaw })
-            .height(64).fontSize(12).fontColor('#111827').placeholderColor('#9CA3AF')
-            .backgroundColor('#F3F4F6').borderRadius(10)
-            .onChange((v: string) => {
-              this.quickSnippetsRaw = v;
-              this.scheduleSavePreferences();
-            })
-        }.width('100%')
-
-        Column({ space: 4 }) {
-          Text('自定义快捷键（每行一条：标签|keysym十进制|mod，mod: 1=Cmd/Ctrl 2=Alt 4=Ctrl 8=Shift）')
-            .fontSize(12).fontColor('#374151').width('100%')
-          TextArea({ placeholder: 'F5|65474|0\n⌘K|107|1', text: this.customShortcutsRaw })
-            .height(64).fontSize(12).fontColor('#111827').placeholderColor('#9CA3AF')
-            .backgroundColor('#F3F4F6').borderRadius(10)
-            .onChange((v: string) => {
-              this.customShortcutsRaw = v;
-              this.scheduleSavePreferences();
-            })
-        }.width('100%')
-      }
-      .width('100%')
-      .padding(16)
-      .borderRadius(20)
-      .backgroundColor('#FFFFFF')
-      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
-
-      // 手势说明入口
-      Row() {
-        Column({ space: 2 }) {
-          Text('手势说明')
-            .fontSize(14)
-            .fontColor('#111827')
-            .fontWeight(FontWeight.Medium)
-          Text('查看触控板与直接点按的全部手势（含三指手势）')
-            .fontSize(11)
-            .fontColor('#6B7280')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Text('›')
-          .fontSize(20)
-          .fontColor('#9CA3AF')
-      }
-      .width('100%')
-      .padding(16)
-      .borderRadius(20)
-      .backgroundColor('#FFFFFF')
-      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
-      .onClick(() => {
+      },
+      onClipboardAutoPullChanged: (_isOn: boolean) => {
+        this.lastSyncedRemoteClip = '';
+        this.savePreferences();
+        this.startClipboardSync();
+      },
+      onOpenGestureGuide: () => {
         this.showGestureGuide = true;
         this.showPanel = false;
-      })
-
-      // 配置备份与重置 / 连接日志
-      Column({ space: 12 }) {
-        Text('配置备份与诊断')
-          .fontSize(15)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .width('100%')
-
-        Row({ space: 8 }) {
-          Button('导出配置JSON')
-            .fontSize(12).height(34).layoutWeight(1).borderRadius(17)
-            .backgroundColor('#374151').fontColor('#FFFFFF')
-            .onClick(() => { this.exportConfig(); })
-
-          PasteButton({ text: PasteDescription.PASTE })
-            .height(34).fontSize(12)
-            .backgroundColor('#2563EB')
-            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-              if (result === PasteButtonOnClickResult.SUCCESS) {
-                this.importConfig();
-              } else {
-                this.showToast('未获剪贴板权限，无法导入配置');
-              }
-            })
-
-          Button('恢复默认')
-            .fontSize(12).height(34).layoutWeight(1).borderRadius(17)
-            .backgroundColor('#B91C1C').fontColor('#FFFFFF')
-            .onClick(() => { this.resetDefaultSettings(); })
-        }.width('100%')
-
-        Row() {
-          Text('最近连接日志')
-            .fontSize(12).fontWeight(FontWeight.Medium).fontColor('#374151').layoutWeight(1)
-          if (this.connectionLog.length > 0) {
-            Text('清空')
-              .fontSize(11).fontColor('#DC2626')
-              .onClick(() => {
-                this.connectionLog = [];
-                this.savePreferences();
-              })
-          }
-        }.width('100%')
-
-        if (this.connectionLog.length === 0) {
-          Text('暂无连接日志').fontSize(11).fontColor('#9CA3AF').width('100%')
-        } else {
-          Column({ space: 2 }) {
-            ForEach(this.connectionLog.slice(0, 8), (line: string, idx: number) => {
-              Text(line)
-                .fontSize(11).fontColor('#4B5563').width('100%')
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            }, (line: string, idx: number) => `cl_${idx}_${line}`)
-          }.width('100%')
-        }
-      }
-      .width('100%')
-      .padding(16)
-      .borderRadius(20)
-      .backgroundColor('#FFFFFF')
-      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
-    }
-    .width('100%')
+      },
+      onExportConfig: () => { this.exportConfig(); },
+      onImportConfig: () => { this.importConfig(); },
+      onResetDefaults: () => { this.resetDefaultSettings(); },
+      onToast: (msg: string) => { this.showToast(msg); }
+    })
   }
 
   // 首页 Tab 0: 远程主机（简洁卡片列表 + 搜索 + 局域网发现 + FAB 添加）
@@ -6095,10 +5610,16 @@ struct Index {
         if (!isNaN(rx)) this.rootGlobalX = rx;
         if (!isNaN(ry)) this.rootGlobalY = ry;
         if (sw > 0 && sh > 0) {
+          const isLand = sw > sh;
+          const orientChanged = this.lastOrientationLandscape !== null && this.lastOrientationLandscape !== isLand;
+          this.lastOrientationLandscape = isLand;
           this.screenW = sw;
           this.screenH = sh;
           if (!this.connected && this.useVirtualDisplay) {
             this.videoAspect = sw / sh;
+          } else if (orientChanged && this.connected && !this.sshActive &&
+            this.activeSessionKind === 'mac' && this.useVirtualDisplay && this.autoRotateVirtualDisplay) {
+            this.scheduleRotateRenegotiate();
           }
         }
       })
