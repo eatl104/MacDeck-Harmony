@@ -76,6 +76,16 @@
                 "maxFileSupported": 20
               }
             ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "macdeck"
+              }
+            ]
           }
         ]
       }

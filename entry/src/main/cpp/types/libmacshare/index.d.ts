@@ -88,6 +88,8 @@ export const requestKeyframe: () => void;
 
 export const setAudioMuted: (muted: boolean) => void;
 
+export const setBackgroundPaused: (paused: boolean) => void;
+
 export const getStats: () => SessionStats;
 
 export interface SshStatus {

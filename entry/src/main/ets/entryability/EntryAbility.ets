@@ -10,9 +10,22 @@ export interface IncomingShareItem {
 
 export default class EntryAbility extends UIAbility {
   private shareSeq: number = 0;
+  private pairSeq: number = 0;
+
+  private handlePairDeepLink(want: Want): boolean {
+    const uri = want && want.uri ? want.uri : '';
+    if (uri && uri.indexOf('macdeck://pair?') === 0) {
+      this.pairSeq++;
+      AppStorage.setOrCreate('pendingPairUri', uri);
+      AppStorage.setOrCreate('pendingPairSeq', this.pairSeq);
+      return true;
+    }
+    return false;
+  }
 
   private handleIncomingShareWant(want: Want): void {
     if (!want) return;
+    if (this.handlePairDeepLink(want)) return;
     const action = want.action || '';
     if (action !== 'ohos.want.action.sendData' && !want.uri) {
       return;

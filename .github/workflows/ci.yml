@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  server-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python server unit tests
+        run: python3 -m unittest tools/test_macdeck_fileserver.py -v
+
+  cpp-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run C++ core tests
+        run: |
+          clang++ -std=c++17 -O2 -Ientry/src/main/cpp \
+            entry/src/main/cpp/crypto_primitives.cpp \
+            entry/src/main/cpp/srtp_enc1103.cpp \
+            entry/src/main/cpp/rtp_depacketizer.cpp \
+            entry/src/main/cpp/media_offer.cpp \
+            entry/src/main/cpp/audio_player.cpp \
+            entry/src/main/cpp/apple_hp_client.cpp \
+            entry/src/main/cpp/ssh_client.cpp \
+            tests/test_core.cpp -lz -o /tmp/test_macshare
+          /tmp/test_macshare

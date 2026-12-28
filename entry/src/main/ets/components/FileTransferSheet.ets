@@ -25,6 +25,8 @@ export struct FileTransferSheet {
   @Prop macFsError: string = '';
   @Prop macFsCertFp: string = '';
   @Prop pendingRetrustFp: string = '';
+  @Prop macFsProgressText: string = '';
+  @Prop failedUploadCount: number = 0;
   @Prop transferHistory: MacTransferRecord[] = [];
   @State showHistory: boolean = false;
 
@@ -75,6 +77,7 @@ export struct FileTransferSheet {
   onPullLanClipboard: () => void = () => {};
   onPushLanClipboard: () => void = () => {};
   onClearHistory: () => void = () => {};
+  onRetryUploads: () => void = () => {};
   onToast: (msg: string) => void = () => {};
 
   build() {
@@ -520,6 +523,20 @@ export struct FileTransferSheet {
               .fontSize(11).fontColor('#93C5FD').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%').padding({ left: 10, right: 10, top: 5, bottom: 5 }).borderRadius(8)
               .backgroundColor('#14FFFFFF')
+
+            if (this.macFsProgressText) {
+              Text(this.macFsProgressText)
+                .fontSize(11).fontColor('#93C5FD').width('100%')
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+
+            if (this.failedUploadCount > 0) {
+              Button(`重试失败的 ${this.failedUploadCount} 个上传`)
+                .fontSize(11).height(28).borderRadius(10).width('100%')
+                .backgroundColor('#B45309').fontColor('#FFFFFF')
+                .enabled(!this.macFsBusy)
+                .onClick(() => this.onRetryUploads())
+            }
 
             if (this.showNewFolderInput) {
               Row({ space: 6 }) {

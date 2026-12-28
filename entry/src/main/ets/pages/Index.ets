@@ -39,6 +39,30 @@ import { GestureGuideModal } from '../components/GestureGuideModal';
 const PREF_NAME = 'macshare_prefs';
 const MOVE_THROTTLE_MS = 16; // ~60Hz pointer move cap
 
+interface QuickSnippet {
+  label: string;
+  text: string;
+}
+
+interface MacUploadTask {
+  uri: string;
+  name: string;
+  rel: string;
+}
+
+interface AppConfigExport {
+  version: number;
+  voiceAutoSend: boolean;
+  voicePostProcess: boolean;
+  voicePunctCmd: boolean;
+  voiceCustomHotwords: string;
+  voiceCorrectionDict: string;
+  quickSnippetsRaw: string;
+  customShortcutsRaw: string;
+  gestureTwoFingerTap: boolean;
+  gestureThreeFinger: boolean;
+}
+
 @Entry
 @Component
 struct Index {
@@ -134,6 +158,9 @@ struct Index {
   @State shareUploadStatus: string = '';
   @StorageProp('pendingShareSeq') @Watch('onIncomingShareChanged') incomingShareSeq: number = 0;
   private lastHandledShareSeq: number = 0;
+  @StorageProp('pendingPairSeq') @Watch('onPairDeepLinkChanged') pendingPairSeq: number = 0;
+  private lastHandledPairSeq: number = 0;
+  @State connectionLog: string[] = [];
   private inboxPollTimer: number = -1;
   private sftpPollTimer: number = -1;
   private sftpLastRevision: number = 0;
@@ -178,6 +205,24 @@ struct Index {
   @State voicePunctCmd: boolean = true;
   @State voiceCustomHotwords: string = '';
   @State voiceCorrectionDict: string = '';
+  @State voiceHistory: string[] = [];
+  @State voiceCorrectTarget: string = '';
+  @State voiceCorrectRight: string = '';
+  @State quickSnippetsRaw: string = '';
+  @State customShortcutsRaw: string = '';
+  @State gestureTwoFingerTap: boolean = true;
+  @State gestureThreeFinger: boolean = true;
+  @State autoQuality: boolean = true;
+  private lowFpsSamples: number = 0;
+  private refreshingQuality: boolean = false;
+  private lastQualityPacketGaps: number = -1;
+  private lastQualitySrtpBad: number = -1;
+  @State clipboardAutoPull: boolean = false;
+  private clipboardSyncTimer: number = -1;
+  private clipboardSyncBusy: boolean = false;
+  private lastSyncedRemoteClip: string = '';
+  @State macFsProgressText: string = '';
+  @State failedUploadCount: number = 0;
   @State showQuickTypeBar: boolean = false; // 悬浮胶囊上方的快捷打字输入条
   @State showGestureGuide: boolean = false; // 手势说明弹窗
   @State showVirtualMouse: boolean = false; // 向日葵风屏幕虚拟鼠标（左键/滚轮/右键/拖拽锁）
@@ -200,6 +245,7 @@ struct Index {
   private activeSshHostKey: string = '';
   private pref: preferences.Preferences | null = null;
   private voiceInput: VoiceInputController = new VoiceInputController();
+  private failedUploads: MacUploadTask[] = [];
   private voiceTempMuted: boolean = false;
   private sshScroller: Scroller = new Scroller();
   private sshPollTimer: number = -1;
@@ -283,16 +329,20 @@ struct Index {
     if (ctx && ctx.filesDir) {
       MacFileClient.setCaDir(ctx.filesDir);
     }
-    this.loadPreferences();
-    this.registerImeHeightListener();
-    this.processPendingIncomingShares();
-    this.startInboxPolling();
-    this.probeHomeHostsOnline();
+      this.loadPreferences();
+      this.registerImeHeightListener();
+      this.processPendingIncomingShares();
+      this.handlePendingPairLink();
+      this.startInboxPolling();
+      this.startClipboardSync();
+      this.probeHomeHostsOnline();
   }
 
   onPageShow(): void {
     this.pageVisible = true;
+    try { macshare.setBackgroundPaused(false); } catch (_eBg) {}
     this.processPendingIncomingShares();
+    this.handlePendingPairLink();
     if (!this.connected && !this.sshActive) {
       this.probeHomeHostsOnline();
     }
@@ -309,6 +359,10 @@ struct Index {
 
   onPageHide(): void {
     this.pageVisible = false;
+    if (this.voiceListening || this.showVoiceBar) {
+      this.cancelVoiceInput();
+    }
+    try { macshare.setBackgroundPaused(true); } catch (_eBg) {}
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
     this.stopEdgeAutoScroll();
@@ -345,6 +399,52 @@ struct Index {
     }, delayMs);
   }
 
+  private evaluateAutoQuality(packetGaps: number, srtpBad: number): void {
+    const gapDelta = this.lastQualityPacketGaps >= 0 ? packetGaps - this.lastQualityPacketGaps : 0;
+    const badDelta = this.lastQualitySrtpBad >= 0 ? srtpBad - this.lastQualitySrtpBad : 0;
+    this.lastQualityPacketGaps = packetGaps;
+    this.lastQualitySrtpBad = srtpBad;
+    if (!this.autoQuality) {
+      this.lowFpsSamples = 0;
+      return;
+    }
+    // Screen sharing is frame-on-demand: a static screen legitimately yields ~0 fps without loss.
+    // Only downgrade when low fps coincides with growing packet gaps / SRTP errors.
+    if (this.fps >= 8 || (gapDelta <= 0 && badDelta <= 0)) {
+      this.lowFpsSamples = 0;
+      return;
+    }
+    this.lowFpsSamples++;
+    if (this.lowFpsSamples < 6) return;
+    this.lowFpsSamples = 0;
+    if (this.renderScale <= 0.5) return;
+    const next = this.renderScale > 0.9 ? 0.75 : 0.5;
+    this.renderScale = next;
+    this.savePreferences();
+    this.logConnection(`帧率过低且丢包增长，自动降档: 渲染清晰度 ${Math.round(next * 100)}%`);
+    this.showToast(`画质流畅度偏低，自动降至 ${Math.round(next * 100)}% 清晰度并重连...`, 2500);
+    this.scheduleQualityReconnect();
+  }
+
+  private scheduleQualityReconnect(): void {
+    if (!this.connected || this.refreshingQuality) return;
+    this.clearRefreshReconnectTimer();
+    this.refreshingQuality = true;
+    this.isRefreshingReconnect = true;
+    this.stopPolling();
+    macshare.disconnect();
+    this.connected = false;
+    this.refreshReconnectTimer = setTimeout(() => {
+      this.refreshReconnectTimer = -1;
+      this.isRefreshingReconnect = false;
+      this.refreshingQuality = false;
+      if (!this.pageVisible || !this.shouldAutoReconnect) return;
+      if (this.host.trim() && this.username.trim()) {
+        this.doConnect(true);
+      }
+    }, 200);
+  }
+
   private onSessionModeChanged(): void {
     if (this.isRefreshingReconnect) return;
     const inSession = this.connected || this.sshActive;
@@ -365,6 +465,7 @@ struct Index {
       this.refreshReconnectTimer = -1;
     }
     this.isRefreshingReconnect = false;
+    this.refreshingQuality = false;
   }
 
   private applyImmersiveBar(immersive: boolean): void {
@@ -395,23 +496,66 @@ struct Index {
     }, 5000);
   }
 
-  private activeCapsuleShortcuts(): QuickKey[] {
-    if (this.activeSessionKind === 'rdp') {
-      return [
-        { label: 'Ctrl+S', keysym: 0x0073, mod: 1 },
-        { label: 'Ctrl+Z', keysym: 0x007A, mod: 1 },
-        { label: 'Ctrl+W', keysym: 0x0077, mod: 1 },
-        { label: 'Alt+Tab', keysym: 0xFF09, mod: 2 },
-        { label: 'Ctrl+C', keysym: 0x0063, mod: 1 },
-      ];
+  private parseCustomShortcuts(): QuickKey[] {
+    const out: QuickKey[] = [];
+    const lines = this.customShortcutsRaw.split(/\r?\n/);
+    for (let i = 0; i < lines.length && out.length < 12; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const parts = line.split('|');
+      if (parts.length < 3) continue;
+      const label = parts[0].trim();
+      const rawKey = parts[1].trim();
+      const rawMod = parts[2].trim();
+      const keyBase = (rawKey.startsWith('0x') || rawKey.startsWith('0X')) ? 16 : 10;
+      const modBase = (rawMod.startsWith('0x') || rawMod.startsWith('0X')) ? 16 : 10;
+      const keysym = parseInt(rawKey, keyBase);
+      const mod = parseInt(rawMod, modBase);
+      if (!label || isNaN(keysym) || keysym <= 0 || keysym > 0xFFFF || isNaN(mod) || mod < 0 || mod > 15) continue;
+      out.push({ label: label, keysym: keysym, mod: mod });
     }
-    return [
-      { label: '⌘S', keysym: 0x0073, mod: 1 },
-      { label: '⌘Z', keysym: 0x007A, mod: 1 },
-      { label: '⌘W', keysym: 0x0077, mod: 1 },
-      { label: '⌘Tab', keysym: 0xFF09, mod: 1 },
-      { label: '⌘C', keysym: 0x0063, mod: 1 },
-    ];
+    return out;
+  }
+
+  private parseSnippets(): QuickSnippet[] {
+    const out: QuickSnippet[] = [];
+    const lines = this.quickSnippetsRaw.split(/\r?\n/);
+    for (let i = 0; i < lines.length && out.length < 12; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const idx = line.indexOf('|');
+      if (idx <= 0 || idx >= line.length - 1) continue;
+      const label = line.substring(0, idx).trim();
+      const text = line.substring(idx + 1).trim();
+      if (label && text) out.push({ label: label, text: text });
+    }
+    return out;
+  }
+
+  private activeCapsuleShortcuts(): QuickKey[] {
+    const base: QuickKey[] = [];
+    if (this.activeSessionKind === 'rdp') {
+      base.push({ label: 'Ctrl+S', keysym: 0x0073, mod: 1 });
+      base.push({ label: 'Ctrl+Z', keysym: 0x007A, mod: 1 });
+      base.push({ label: 'Ctrl+W', keysym: 0x0077, mod: 1 });
+      base.push({ label: 'Alt+Tab', keysym: 0xFF09, mod: 2 });
+      base.push({ label: 'Ctrl+C', keysym: 0x0063, mod: 1 });
+    } else {
+      base.push({ label: '⌘S', keysym: 0x0073, mod: 1 });
+      base.push({ label: '⌘Z', keysym: 0x007A, mod: 1 });
+      base.push({ label: '⌘W', keysym: 0x0077, mod: 1 });
+      base.push({ label: '⌘Tab', keysym: 0xFF09, mod: 1 });
+      base.push({ label: '⌘C', keysym: 0x0063, mod: 1 });
+    }
+    const custom = this.parseCustomShortcuts();
+    for (let i = 0; i < custom.length; i++) {
+      let dup = false;
+      for (let j = 0; j < base.length; j++) {
+        if (base[j].label === custom[i].label) { dup = true; break; }
+      }
+      if (!dup) base.push(custom[i]);
+    }
+    return base;
   }
 
   private probeHomeHostsOnline(force: boolean = false): void {
@@ -552,9 +696,10 @@ struct Index {
       this.showToast('保存新证书失败');
       return;
     }
-    this.macFsCertFp = newFp;
-    this.macFsError = '';
-    this.showToast('已确认并信任新证书');
+      this.macFsCertFp = newFp;
+      this.macFsError = '';
+      this.logConnection(`信任新证书 ${h}`);
+      this.showToast('已确认并信任新证书');
     if (this.macFsToken.trim()) {
       await this.loadMacFsDir(this.macFsPath);
     }
@@ -645,6 +790,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.stopClipboardSync();
     if (this.prefSaveTimer !== -1) {
       clearTimeout(this.prefSaveTimer);
       this.prefSaveTimer = -1;
@@ -853,6 +999,21 @@ struct Index {
       this.voicePunctCmd = this.pref.getSync('voicePunctCmd', true) as boolean;
       this.voiceCustomHotwords = this.pref.getSync('voiceCustomHotwords', '') as string;
       this.voiceCorrectionDict = this.pref.getSync('voiceCorrectionDict', '') as string;
+      this.quickSnippetsRaw = this.pref.getSync('quickSnippetsRaw', '') as string;
+      this.customShortcutsRaw = this.pref.getSync('customShortcutsRaw', '') as string;
+      this.gestureTwoFingerTap = this.pref.getSync('gestureTwoFingerTap', true) as boolean;
+      this.gestureThreeFinger = this.pref.getSync('gestureThreeFinger', true) as boolean;
+      this.autoQuality = this.pref.getSync('autoQuality', true) as boolean;
+      this.clipboardAutoPull = this.pref.getSync('clipboardAutoPull', false) as boolean;
+      const rawVoiceHist = this.pref.getSync('voiceHistory', '[]') as string;
+      try {
+        const parsedVoiceHist = JSON.parse(rawVoiceHist) as string[];
+        if (Array.isArray(parsedVoiceHist)) {
+          this.voiceHistory = parsedVoiceHist.slice(0, 10);
+        }
+      } catch (_e4) {
+        this.voiceHistory = [];
+      }
       const rawHist = this.pref.getSync('transferHistory', '[]') as string;
       try {
         const parsedHist = JSON.parse(rawHist) as MacTransferRecord[];
@@ -861,6 +1022,15 @@ struct Index {
         }
       } catch (_e5) {
         this.transferHistory = [];
+      }
+      const rawLog = this.pref.getSync('connectionLog', '[]') as string;
+      try {
+        const parsedLog = JSON.parse(rawLog) as string[];
+        if (Array.isArray(parsedLog)) {
+          this.connectionLog = parsedLog.slice(0, 30);
+        }
+      } catch (_eLog) {
+        this.connectionLog = [];
       }
       const rawPorts = this.pref.getSync('macFsPorts', '{}') as string;
       try {
@@ -967,6 +1137,14 @@ struct Index {
       this.pref.putSync('voicePunctCmd', this.voicePunctCmd);
       this.pref.putSync('voiceCustomHotwords', this.voiceCustomHotwords);
       this.pref.putSync('voiceCorrectionDict', this.voiceCorrectionDict);
+      this.pref.putSync('voiceHistory', JSON.stringify(this.voiceHistory.slice(0, 10)));
+      this.pref.putSync('quickSnippetsRaw', this.quickSnippetsRaw);
+      this.pref.putSync('customShortcutsRaw', this.customShortcutsRaw);
+      this.pref.putSync('gestureTwoFingerTap', this.gestureTwoFingerTap);
+      this.pref.putSync('gestureThreeFinger', this.gestureThreeFinger);
+      this.pref.putSync('autoQuality', this.autoQuality);
+      this.pref.putSync('clipboardAutoPull', this.clipboardAutoPull);
+      this.pref.putSync('connectionLog', JSON.stringify(this.connectionLog.slice(0, 30)));
       this.pref.putSync('transferHistory', JSON.stringify(this.transferHistory.slice(0, 30)));
       this.pref.putSync('macFsPorts', JSON.stringify(MacFileClient.exportHostPorts()));
       this.pref.flush();
@@ -1152,8 +1330,10 @@ struct Index {
       this.statsText = `正在连接 RDP ${item.host}:${item.port}...`;
       this.startPolling();
       this.startInboxPolling();
+      this.logConnection(`连接 RDP ${item.host}:${item.port}`);
     } else {
       this.showToast('启动 Windows RDP 连接失败');
+      this.logConnection(`连接 RDP 失败 ${item.host}:${item.port}`);
     }
   }
 
@@ -2122,7 +2302,7 @@ struct Index {
       }
 
       if (nPts >= 3 || this.maxTouchPoints >= 3) {
-        this.handleThreeFingerMove(px, py);
+        if (this.gestureThreeFinger) this.handleThreeFingerMove(px, py);
         return;
       }
 
@@ -2207,12 +2387,12 @@ struct Index {
             this.longPressReadyDrag = false;
             macshare.clickAtCursor(2);
           } else if (this.maxTouchPoints >= 3) {
-            if (!this.threeFingerSwipeFired && !this.touchMoved && (now - this.downTimeMs) < 350) {
+            if (this.gestureThreeFinger && !this.threeFingerSwipeFired && !this.touchMoved && (now - this.downTimeMs) < 350) {
               this.triggerHaptic();
               macshare.clickAtCursor(4);
             }
           } else if (this.maxTouchPoints === 2) {
-            if (!this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 320) {
+            if (this.gestureTwoFingerTap && !this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 320) {
               this.handleTwoFingerTapComplete(now);
             }
           } else if (!this.longPressFired && !this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 350) {
@@ -2315,7 +2495,7 @@ struct Index {
       }
 
       if (nPts >= 3 || this.maxTouchPoints >= 3) {
-        this.handleThreeFingerMove(px, py);
+        if (this.gestureThreeFinger) this.handleThreeFingerMove(px, py);
         return;
       }
 
@@ -2384,12 +2564,12 @@ struct Index {
             this.longPressReadyDrag = false;
             macshare.clickAtCursor(2);
           } else if (this.maxTouchPoints >= 3) {
-            if (!this.threeFingerSwipeFired && !this.touchMoved && (now - this.downTimeMs) < 350) {
+            if (this.gestureThreeFinger && !this.threeFingerSwipeFired && !this.touchMoved && (now - this.downTimeMs) < 350) {
               this.triggerHaptic();
               macshare.clickAtCursor(4);
             }
           } else if (this.maxTouchPoints === 2) {
-            if (!this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 320) {
+            if (this.gestureTwoFingerTap && !this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 320) {
               this.handleTwoFingerTapComplete(now);
             }
           } else if (!this.pinchActive && !this.touchMoved && (now - this.downTimeMs) < 320) {
@@ -2434,6 +2614,9 @@ struct Index {
         this.fpsHistory = nextHist;
         this.lastDecodedFrames = st.decodedFrames;
         this.lastPollTime = now;
+        if (this.connected && this.pageVisible && this.activeSessionKind === 'mac') {
+          this.evaluateAutoQuality(st.packetGaps, st.srtpBad);
+        }
       }
       if (st.state === 'Streaming RDP' && st.certFingerprint) {
         this.pinRdpFingerprint(st.certFingerprint);
@@ -2535,11 +2718,13 @@ struct Index {
       this.panY = 0;
       this.startPolling();
       this.startInboxPolling();
+      this.logConnection(`连接 Mac ${this.host.trim()}`);
       if (this.enableAudio && this.audioMuted) {
         this.showToast('已默认静音，点顶部 🔇 可开启声音');
       }
     } else {
       this.statsText = '启动连接失败，请确认画面已就绪';
+      this.logConnection(`连接 Mac 失败 ${this.host.trim()}`);
     }
   }
 
@@ -2952,6 +3137,172 @@ struct Index {
     }
   }
 
+  private stopClipboardSync(): void {
+    if (this.clipboardSyncTimer !== -1) {
+      clearInterval(this.clipboardSyncTimer);
+      this.clipboardSyncTimer = -1;
+    }
+  }
+
+  private startClipboardSync(): void {
+    this.stopClipboardSync();
+    if (!this.clipboardAutoPull) return;
+    this.clipboardSyncTimer = setInterval(() => {
+      if (!this.pageVisible || !this.clipboardAutoPull) return;
+      this.pollRemoteClipboardForSync();
+    }, 4000);
+  }
+
+  private async pollRemoteClipboardForSync(): Promise<void> {
+    if (this.clipboardSyncBusy) return;
+    const h = this.getActiveFsHost();
+    if (!h) return;
+    const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
+    if (!tok || !MacFileClient.hasPinnedCert(h)) return;
+    this.clipboardSyncBusy = true;
+    const txt = await MacFileClient.getClipboardText(h, tok);
+    this.clipboardSyncBusy = false;
+    if (!txt || txt === this.lastSyncedRemoteClip) return;
+    this.lastSyncedRemoteClip = txt;
+    try {
+      const pb = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
+      await pb.setData(data);
+      this.showToast(`已自动同步电脑剪贴板 (${txt.length} 字)`, 1500);
+    } catch (_e) {}
+  }
+
+  private logConnection(event: string): void {
+    const d = new Date();
+    const hh = d.getHours() < 10 ? `0${d.getHours()}` : `${d.getHours()}`;
+    const mm = d.getMinutes() < 10 ? `0${d.getMinutes()}` : `${d.getMinutes()}`;
+    const ss = d.getSeconds() < 10 ? `0${d.getSeconds()}` : `${d.getSeconds()}`;
+    this.connectionLog = [`${hh}:${mm}:${ss} ${event}`].concat(this.connectionLog).slice(0, 30);
+    this.scheduleSavePreferences();
+  }
+
+  private onPairDeepLinkChanged(): void {
+    this.handlePendingPairLink();
+  }
+
+  private async doApplyPairLink(raw: string): Promise<void> {
+    const st = await this.applyPairUriIfPresent(raw);
+    if (st === 'none') {
+      this.showToast('配对链接格式无效', 3000);
+      return;
+    }
+    if (st === 'pin_failed') return;
+    this.macFsMode = true;
+    this.showFileModal = true;
+    this.showToast(`配对成功: ${this.macFsTargetHost}`);
+    await this.loadMacFsDir('');
+  }
+
+  private async handlePendingPairLink(): Promise<void> {
+    if (this.pendingPairSeq <= this.lastHandledPairSeq) return;
+    const raw = AppStorage.get<string>('pendingPairUri') || '';
+    if (!raw) return;
+    this.lastHandledPairSeq = this.pendingPairSeq;
+    AppStorage.setOrCreate('pendingPairUri', '');
+    const parsed = MacFileClient.parsePairUri(raw);
+    if (!parsed) {
+      this.showToast('配对链接格式无效', 3000);
+      return;
+    }
+    const fpText = parsed.fp ? parsed.fp : '未提供（将首次信任服务器证书）';
+    AlertDialog.show({
+      title: '确认配对连接',
+      message: `外部链接请求配对：\n主机: ${parsed.host}:${parsed.port}\n系统: ${parsed.os || '未知'}\n证书指纹: ${fpText}\n\n确认后才会写入并连接，是否继续？`,
+      primaryButton: {
+        value: '确认配对',
+        action: () => { this.doApplyPairLink(raw); }
+      },
+      secondaryButton: {
+        value: '取消',
+        action: () => { this.showToast('已取消配对'); }
+      }
+    });
+  }
+
+  private async exportConfig(): Promise<void> {
+    const cfg: AppConfigExport = {
+      version: 1,
+      voiceAutoSend: this.voiceAutoSend,
+      voicePostProcess: this.voicePostProcess,
+      voicePunctCmd: this.voicePunctCmd,
+      voiceCustomHotwords: this.voiceCustomHotwords,
+      voiceCorrectionDict: this.voiceCorrectionDict,
+      quickSnippetsRaw: this.quickSnippetsRaw,
+      customShortcutsRaw: this.customShortcutsRaw,
+      gestureTwoFingerTap: this.gestureTwoFingerTap,
+      gestureThreeFinger: this.gestureThreeFinger
+    };
+    try {
+      const pb = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, JSON.stringify(cfg));
+      await pb.setData(data);
+      this.showToast('已复制配置 JSON 到剪贴板（不含主机与密码）');
+    } catch (_e) {
+      this.showToast('复制配置失败');
+    }
+  }
+
+  private async importConfig(): Promise<void> {
+    let raw = '';
+    try {
+      const pb = pasteboard.getSystemPasteboard();
+      const data = await pb.getData();
+      raw = data ? data.getPrimaryText() : '';
+    } catch (_e) {
+      this.showToast('读取剪贴板失败');
+      return;
+    }
+    if (!raw) {
+      this.showToast('剪贴板为空');
+      return;
+    }
+    try {
+      const cfg = JSON.parse(raw) as AppConfigExport;
+      if (!cfg || cfg.version !== 1) {
+        this.showToast('配置格式不支持');
+        return;
+      }
+      if (typeof cfg.voiceAutoSend === 'boolean') this.voiceAutoSend = cfg.voiceAutoSend;
+      if (typeof cfg.voicePostProcess === 'boolean') this.voicePostProcess = cfg.voicePostProcess;
+      if (typeof cfg.voicePunctCmd === 'boolean') this.voicePunctCmd = cfg.voicePunctCmd;
+      if (typeof cfg.voiceCustomHotwords === 'string') this.voiceCustomHotwords = cfg.voiceCustomHotwords;
+      if (typeof cfg.voiceCorrectionDict === 'string') this.voiceCorrectionDict = cfg.voiceCorrectionDict;
+      if (typeof cfg.quickSnippetsRaw === 'string') this.quickSnippetsRaw = cfg.quickSnippetsRaw;
+      if (typeof cfg.customShortcutsRaw === 'string') this.customShortcutsRaw = cfg.customShortcutsRaw;
+      if (typeof cfg.gestureTwoFingerTap === 'boolean') this.gestureTwoFingerTap = cfg.gestureTwoFingerTap;
+      if (typeof cfg.gestureThreeFinger === 'boolean') this.gestureThreeFinger = cfg.gestureThreeFinger;
+      this.savePreferences();
+      this.showToast('配置已导入');
+    } catch (_e) {
+      this.showToast('配置解析失败');
+    }
+  }
+
+  private resetDefaultSettings(): void {
+    this.voiceAutoSend = false;
+    this.voicePostProcess = true;
+    this.voicePunctCmd = true;
+    this.voiceCustomHotwords = '';
+    this.voiceCorrectionDict = '';
+    this.voiceHistory = [];
+    this.voiceCorrectTarget = '';
+    this.voiceCorrectRight = '';
+    this.quickSnippetsRaw = '';
+    this.customShortcutsRaw = '';
+    this.gestureTwoFingerTap = true;
+    this.gestureThreeFinger = true;
+    this.autoQuality = true;
+    this.clipboardAutoPull = false;
+    this.stopClipboardSync();
+    this.savePreferences();
+    this.showToast('已恢复语音/手势/快捷默认设置');
+  }
+
   private onIncomingShareChanged(): void {
     this.processPendingIncomingShares();
   }
@@ -3174,36 +3525,72 @@ struct Index {
     const tok = this.macFsToken.trim();
     const ctx = this.getAbilityContext();
     if (!ctx || !h || !tok) return;
+    let uris: Array<string> = [];
     try {
       const docPicker = new picker.DocumentViewPicker(ctx);
       const opts = new picker.DocumentSelectOptions();
-      opts.maxSelectNumber = 1;
-      const uris: Array<string> = await docPicker.select(opts);
-      if (!uris || uris.length === 0) return;
-      const uri = uris[0];
+      opts.maxSelectNumber = 20;
+      uris = await docPicker.select(opts);
+    } catch (_e) {
+      this.showToast('选择文件取消或读取失败');
+      return;
+    }
+    if (!uris || uris.length === 0) return;
+    const tasks: MacUploadTask[] = [];
+    for (let i = 0; i < uris.length; i++) {
+      const uri = uris[i];
       let decoded = uri;
-      try { decoded = decodeURIComponent(uri); } catch (_e) {}
+      try { decoded = decodeURIComponent(uri); } catch (_e2) {}
       const slashIdx = decoded.lastIndexOf('/');
       const fname = (slashIdx >= 0 && slashIdx + 1 < decoded.length)
         ? decoded.substring(slashIdx + 1)
-        : `upload_${Date.now()}`;
-      this.macFsBusy = true;
-      this.showToast(`正在流式加密上传: ${fname}...`, 2000);
+        : `upload_${Date.now()}_${i}`;
       const rel = this.macFsPath ? `${this.macFsPath}/${fname}` : fname;
-      const res = await MacFileClient.uploadFromUri(h, tok, rel, uri);
-      this.macFsBusy = false;
-      if (res.ok) {
-        this.recordTransfer('up', fname, res.bytes || 0, h, true);
-        this.showToast(`上传完成: ${fname}`);
-        await this.loadMacFsDir(this.macFsPath);
-      } else {
-        this.recordTransfer('up', fname, res.bytes || 0, h, false);
-        this.showToast(res.error || '上传失败');
-      }
-    } catch (_e) {
-      this.macFsBusy = false;
-      this.showToast('选择文件取消或读取失败');
+      tasks.push({ uri: uri, name: fname, rel: rel });
     }
+    this.failedUploads = [];
+    this.failedUploadCount = 0;
+    await this.runUploadQueue(h, tok, tasks);
+  }
+
+  private async runUploadQueue(h: string, tok: string, tasks: MacUploadTask[]): Promise<void> {
+    this.macFsBusy = true;
+    this.macFsError = '';
+    let okCount = 0;
+    let failCount = 0;
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      this.macFsProgressText = `上传 ${i + 1}/${tasks.length}: ${t.name} 0%`;
+      this.showToast(`正在流式加密上传 ${i + 1}/${tasks.length}: ${t.name}...`, 1500);
+      const res = await MacFileClient.uploadFromUri(h, tok, t.rel, t.uri, (sent: number, total: number) => {
+        const pct = total > 0 ? Math.min(100, Math.floor(sent * 100 / total)) : 100;
+        this.macFsProgressText = `上传 ${i + 1}/${tasks.length}: ${t.name} ${pct}%`;
+      });
+      if (res.ok) {
+        okCount++;
+        this.recordTransfer('up', t.name, res.bytes || 0, h, true);
+      } else {
+        failCount++;
+        this.failedUploads.push(t);
+        this.recordTransfer('up', t.name, res.bytes || 0, h, false);
+      }
+    }
+    this.macFsProgressText = '';
+    this.macFsBusy = false;
+    this.failedUploadCount = this.failedUploads.length;
+    this.showToast(failCount === 0 ? `已上传 ${okCount} 个文件` : `上传完成 ${okCount} 成功 / ${failCount} 失败，可点重试`, 3000);
+    if (okCount > 0) await this.loadMacFsDir(this.macFsPath);
+  }
+
+  private async retryFailedUploads(): Promise<void> {
+    if (this.macFsBusy || this.failedUploads.length === 0) return;
+    const h = this.getActiveFsHost();
+    const tok = this.macFsToken.trim();
+    if (!h || !tok) return;
+    const tasks = this.failedUploads.slice();
+    this.failedUploads = [];
+    this.failedUploadCount = 0;
+    await this.runUploadQueue(h, tok, tasks);
   }
 
   private async pickAndDownloadMacFs(entry: SftpEntry): Promise<void> {
@@ -3220,9 +3607,14 @@ struct Index {
       if (!uris || uris.length === 0) return;
       const dst = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       this.macFsBusy = true;
+      this.macFsProgressText = `下载: ${entry.name} 0%`;
       this.showToast(`正在流式下载: ${entry.name}...`, 2500);
       const rel = this.macFsPath ? `${this.macFsPath}/${entry.name}` : entry.name;
-      const dl = await MacFileClient.downloadToFd(h, tok, rel, dst.fd);
+      const dl = await MacFileClient.downloadToFd(h, tok, rel, dst.fd, (received: number, total: number) => {
+        const pct = total > 0 ? Math.min(100, Math.floor(received * 100 / total)) : 100;
+        this.macFsProgressText = `下载: ${entry.name} ${pct}%`;
+      });
+      this.macFsProgressText = '';
       fileIo.closeSync(dst);
       this.macFsBusy = false;
       if (!dl.ok) {
@@ -3233,6 +3625,7 @@ struct Index {
       this.recordTransfer('down', entry.name, entry.size, h, true);
       this.showToast(`下载完成: ${entry.name}`);
     } catch (_e) {
+      this.macFsProgressText = '';
       this.macFsBusy = false;
       this.showToast('保存取消或写入失败');
     }
@@ -3287,6 +3680,9 @@ struct Index {
   }
 
   private openLanFileModal(hostIp: string, label: string): void {
+    this.failedUploads = [];
+    this.failedUploadCount = 0;
+    this.macFsProgressText = '';
     const h = hostIp.trim();
     if (!h) return;
     this.triggerHaptic();
@@ -3312,6 +3708,7 @@ struct Index {
       this.macFsOnline = info.ok;
       if (info.ok && info.error === 'CERT_MISMATCH') {
         this.macFsError = '服务器证书已变更，请点击下方「重新信任服务器证书」核对新指纹';
+        this.logConnection(`证书变更 ${h}`);
         return;
       }
       if (info.fingerprint) this.macFsCertFp = info.fingerprint;
@@ -3702,6 +4099,7 @@ struct Index {
     this.bgMacAlive = false;
     this.bgRdpAlive = false;
     this.statsText = '已断开连接';
+    this.logConnection('断开当前会话');
   }
 
   private toggleMute(): void {
@@ -3925,6 +4323,10 @@ struct Index {
       },
       onFinal: (txt: string) => {
         this.voiceLiveText = txt;
+        if (txt.length > 0) {
+          this.voiceHistory = [txt].concat(this.voiceHistory).slice(0, 10);
+          this.savePreferences();
+        }
         if (txt.length > 0 && this.connected && !this.readOnly) {
           if (this.voiceAutoSend) {
             macshare.sendText(txt);
@@ -4452,6 +4854,142 @@ struct Index {
               this.scheduleSavePreferences();
             })
         }.width('100%')
+
+        if (this.voiceHistory.length > 0) {
+          Column({ space: 4 }) {
+            Text('最近语音结果（点选作为错词，一键加入纠错词典）')
+              .fontSize(12).fontColor('#374151').width('100%')
+            ForEach(this.voiceHistory.slice(0, 5), (vh: string, idx: number) => {
+              Text(vh)
+                .fontSize(12)
+                .fontColor(this.voiceCorrectTarget === vh ? '#0A59F7' : '#374151')
+                .width('100%')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .padding({ top: 4, bottom: 4 })
+                .borderRadius(6)
+                .backgroundColor(this.voiceCorrectTarget === vh ? '#EFF6FF' : '#F9FAFB')
+                .onClick(() => { this.voiceCorrectTarget = vh; })
+            }, (vh: string, idx: number) => `vh_${idx}_${vh}`)
+            Row({ space: 6 }) {
+              TextInput({ placeholder: '错词', text: this.voiceCorrectTarget })
+                .height(34).fontSize(12).fontColor('#111827').placeholderColor('#9CA3AF')
+                .backgroundColor('#F3F4F6').borderRadius(8).layoutWeight(1)
+                .onChange((v: string) => { this.voiceCorrectTarget = v; })
+              TextInput({ placeholder: '正确写法', text: this.voiceCorrectRight })
+                .height(34).fontSize(12).fontColor('#111827').placeholderColor('#9CA3AF')
+                .backgroundColor('#F3F4F6').borderRadius(8).layoutWeight(1)
+                .onChange((v: string) => { this.voiceCorrectRight = v; })
+              Button('加入')
+                .fontSize(11).height(34).padding({ left: 10, right: 10 }).borderRadius(8)
+                .backgroundColor('#0A59F7').fontColor('#FFFFFF')
+                .onClick(() => {
+                  const w = this.voiceCorrectTarget.trim();
+                  const r = this.voiceCorrectRight.trim();
+                  if (!w || !r) { this.showToast('请填写错词和正确写法'); return; }
+                  const entry = `${w}=${r}`;
+                  const cur = this.voiceCorrectionDict.trim();
+                  this.voiceCorrectionDict = cur ? `${cur}, ${entry}` : entry;
+                  this.voiceCorrectTarget = '';
+                  this.voiceCorrectRight = '';
+                  this.savePreferences();
+                  this.showToast('已加入纠错词典');
+                })
+            }.width('100%')
+          }.width('100%')
+        }
+      }
+      .width('100%')
+      .padding(16)
+      .borderRadius(20)
+      .backgroundColor('#FFFFFF')
+      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
+
+      // 手势与快捷增强卡片
+      Column({ space: 12 }) {
+        Text('手势与快捷增强')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#111827')
+          .width('100%')
+
+        Row() {
+          Column({ space: 2 }) {
+            Text('双指轻点右键 / 双击顶栏').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
+            Text('关闭后双指轻点不再触发右键或切换顶栏').fontSize(11).fontColor('#6B7280')
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.gestureTwoFingerTap })
+            .selectedColor('#0A59F7')
+            .onChange((isOn: boolean) => {
+              this.gestureTwoFingerTap = isOn;
+              this.savePreferences();
+            })
+        }.width('100%')
+
+        Row() {
+          Column({ space: 2 }) {
+            Text('三指手势（中键/调度中心/切换桌面）').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
+            Text('关闭后三指轻点与三指滑动均不触发').fontSize(11).fontColor('#6B7280')
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.gestureThreeFinger })
+            .selectedColor('#0A59F7')
+            .onChange((isOn: boolean) => {
+              this.gestureThreeFinger = isOn;
+              this.savePreferences();
+            })
+        }.width('100%')
+
+        Row() {
+          Column({ space: 2 }) {
+            Text('帧率过低自动降低清晰度').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
+            Text('仅 Mac 会话：持续低于 8fps 约 5 秒时自动降一档渲染比例并重连').fontSize(11).fontColor('#6B7280')
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.autoQuality })
+            .selectedColor('#0A59F7')
+            .onChange((isOn: boolean) => {
+              this.autoQuality = isOn;
+              this.savePreferences();
+            })
+        }.width('100%')
+
+        Row() {
+          Column({ space: 2 }) {
+            Text('自动同步电脑剪贴板到手机').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
+            Text('开启后每 4 秒拉取一次远端剪贴板变化并覆盖手机剪贴板（需已连接安全文件服务）').fontSize(11).fontColor('#6B7280')
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.clipboardAutoPull })
+            .selectedColor('#0A59F7')
+            .onChange((isOn: boolean) => {
+              this.clipboardAutoPull = isOn;
+              this.lastSyncedRemoteClip = '';
+              this.savePreferences();
+              this.startClipboardSync();
+            })
+        }.width('100%')
+
+        Column({ space: 4 }) {
+          Text('快捷片段（每行一条：名称|内容，显示在底部胶囊快捷条）')
+            .fontSize(12).fontColor('#374151').width('100%')
+          TextArea({ placeholder: '常用命令|ls -la\n邮箱|name@example.com', text: this.quickSnippetsRaw })
+            .height(64).fontSize(12).fontColor('#111827').placeholderColor('#9CA3AF')
+            .backgroundColor('#F3F4F6').borderRadius(10)
+            .onChange((v: string) => {
+              this.quickSnippetsRaw = v;
+              this.scheduleSavePreferences();
+            })
+        }.width('100%')
+
+        Column({ space: 4 }) {
+          Text('自定义快捷键（每行一条：标签|keysym十进制|mod，mod: 1=Cmd/Ctrl 2=Alt 4=Ctrl 8=Shift）')
+            .fontSize(12).fontColor('#374151').width('100%')
+          TextArea({ placeholder: 'F5|65474|0\n⌘K|107|1', text: this.customShortcutsRaw })
+            .height(64).fontSize(12).fontColor('#111827').placeholderColor('#9CA3AF')
+            .backgroundColor('#F3F4F6').borderRadius(10)
+            .onChange((v: string) => {
+              this.customShortcutsRaw = v;
+              this.scheduleSavePreferences();
+            })
+        }.width('100%')
       }
       .width('100%')
       .padding(16)
@@ -4486,6 +5024,68 @@ struct Index {
         this.showGestureGuide = true;
         this.showPanel = false;
       })
+
+      // 配置备份与重置 / 连接日志
+      Column({ space: 12 }) {
+        Text('配置备份与诊断')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#111827')
+          .width('100%')
+
+        Row({ space: 8 }) {
+          Button('导出配置JSON')
+            .fontSize(12).height(34).layoutWeight(1).borderRadius(17)
+            .backgroundColor('#374151').fontColor('#FFFFFF')
+            .onClick(() => { this.exportConfig(); })
+
+          PasteButton({ text: PasteDescription.PASTE })
+            .height(34).fontSize(12)
+            .backgroundColor('#2563EB')
+            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.importConfig();
+              } else {
+                this.showToast('未获剪贴板权限，无法导入配置');
+              }
+            })
+
+          Button('恢复默认')
+            .fontSize(12).height(34).layoutWeight(1).borderRadius(17)
+            .backgroundColor('#B91C1C').fontColor('#FFFFFF')
+            .onClick(() => { this.resetDefaultSettings(); })
+        }.width('100%')
+
+        Row() {
+          Text('最近连接日志')
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor('#374151').layoutWeight(1)
+          if (this.connectionLog.length > 0) {
+            Text('清空')
+              .fontSize(11).fontColor('#DC2626')
+              .onClick(() => {
+                this.connectionLog = [];
+                this.savePreferences();
+              })
+          }
+        }.width('100%')
+
+        if (this.connectionLog.length === 0) {
+          Text('暂无连接日志').fontSize(11).fontColor('#9CA3AF').width('100%')
+        } else {
+          Column({ space: 2 }) {
+            ForEach(this.connectionLog.slice(0, 8), (line: string, idx: number) => {
+              Text(line)
+                .fontSize(11).fontColor('#4B5563').width('100%')
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }, (line: string, idx: number) => `cl_${idx}_${line}`)
+          }.width('100%')
+        }
+      }
+      .width('100%')
+      .padding(16)
+      .borderRadius(20)
+      .backgroundColor('#FFFFFF')
+      .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
     }
     .width('100%')
   }
@@ -6146,6 +6746,26 @@ struct Index {
                   .onClick(() => this.tapQuickKey(sc))
               }, (sc: QuickKey) => `sc_${this.activeSessionKind}_${sc.label}`)
 
+              // 自定义快捷片段（设置页每行 名称|内容）
+              ForEach(this.parseSnippets(), (sn: QuickSnippet) => {
+                Text(sn.label)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#FDE68A')
+                  .height(38)
+                  .padding({ left: 10, right: 10 })
+                  .borderRadius(19)
+                  .backgroundColor('#3A2E12')
+                  .border({ width: 0.8, color: '#7C5E1E' })
+                  .maxLines(1)
+                  .onClick(() => {
+                    if (!this.connected || this.readOnly) return;
+                    this.triggerHaptic();
+                    macshare.sendText(sn.text);
+                    this.showToast(`已发送片段: ${sn.label}`);
+                  })
+              }, (sn: QuickSnippet) => `sn_${sn.label}_${sn.text}`)
+
               // 收回右侧贴边小把手
               Stack() {
                 SymbolGlyph($r('sys.symbol.xmark'))
@@ -6521,6 +7141,8 @@ struct Index {
           macFsError: this.macFsError,
           macFsCertFp: this.macFsCertFp,
           pendingRetrustFp: this.pendingRetrustFp,
+          macFsProgressText: this.macFsProgressText,
+          failedUploadCount: this.failedUploadCount,
           transferHistory: this.transferHistory,
           sftpConnected: this.sftpConnected,
           sftpBusy: this.sftpBusy,
@@ -6537,6 +7159,7 @@ struct Index {
           newFolderName: $newFolderName,
           onClose: () => this.closeFileModal(),
           onToast: (msg: string) => this.showToast(msg),
+          onRetryUploads: () => { this.retryFailedUploads(); },
           onPickAndAddToRdpShare: () => { this.pickAndAddToRdpShare(); },
           onRefreshRdpShareList: () => this.refreshRdpShareList(),
           onSaveFromRdpShare: (entry: SftpEntry) => { this.saveFromRdpShare(entry); },
@@ -6554,6 +7177,7 @@ struct Index {
               this.macFsOnline = info.ok;
               if (info.ok && info.error === 'CERT_MISMATCH') {
                 this.macFsError = '服务器证书已变更，请点击下方「重新信任服务器证书」核对新指纹';
+                this.logConnection(`证书变更 ${this.getActiveFsHost()}`);
                 return;
               }
               if (info.fingerprint) this.macFsCertFp = info.fingerprint;

@@ -342,6 +342,17 @@ napi_value NapiRequestKeyframe(napi_env env, napi_callback_info /*info*/) {
     return undef;
 }
 
+napi_value NapiSetBackgroundPaused(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool paused = argc >= 1 ? get_bool(env, args[0], false) : false;
+    macshare::AppController::instance().set_background_paused(paused);
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
 napi_value NapiSetAudioMuted(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1]{};
@@ -668,6 +679,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"saveServerClipboardImageFd", nullptr, NapiSaveServerClipboardImageFd, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getLogs", nullptr, NapiGetLogs, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"requestKeyframe", nullptr, NapiRequestKeyframe, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setBackgroundPaused", nullptr, NapiSetBackgroundPaused, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setAudioMuted", nullptr, NapiSetAudioMuted, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStats", nullptr, NapiGetStats, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sshConnect", nullptr, NapiSshConnect, nullptr, nullptr, nullptr, napi_default, nullptr},

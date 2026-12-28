@@ -41,6 +41,7 @@ public:
     bool save_server_clipboard_image_fd(int local_fd);
     void request_keyframe();
     void set_audio_muted(bool muted);
+    void set_background_paused(bool paused);
     SessionStats get_stats();
     uint64_t decoded_frames() const;
 
@@ -71,6 +72,7 @@ private:
     bool active_use_vdisp_ = false;
     bool mac_user_muted_ = true;
     VideoCodec active_codec_ = VideoCodec::kHevc;
+    std::atomic<bool> background_paused_{false};
 
     std::atomic<float> cursor_x_{0.5f};
     std::atomic<float> cursor_y_{0.5f};

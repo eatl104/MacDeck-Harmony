@@ -89,6 +89,9 @@ bool AppController::connect(const ConnectConfig& in_cfg) {
             if (active_mode_.load() != ActiveDesktopMode::kMac) {
                 return;
             }
+            if (background_paused_.load()) {
+                return;
+            }
             if (au.codec != active_codec_) {
                 active_codec_ = au.codec;
                 auto st = client_.stats();
@@ -294,6 +297,35 @@ void AppController::request_keyframe() {
         rdp_client_.request_refresh();
     } else {
         client_.request_keyframe();
+    }
+}
+
+void AppController::set_background_paused(bool paused) {
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    background_paused_.store(paused);
+    if (paused) {
+        // Keep network sessions alive but stop decoding/rendering and mute audio to save battery/CPU
+#ifdef __OHOS__
+        if (active_mode_.load() == ActiveDesktopMode::kRdp) {
+            rdp_client_.set_native_window(nullptr);
+        }
+#endif
+        if (client_.is_running()) {
+            client_.set_audio_muted(true);
+        }
+        LOGI("set_background_paused -> true");
+    } else {
+#ifdef __OHOS__
+        if (active_mode_.load() == ActiveDesktopMode::kRdp && native_window_) {
+            rdp_client_.set_native_window(native_window_);
+            rdp_client_.request_refresh();
+        }
+#endif
+        if (active_mode_.load() == ActiveDesktopMode::kMac && client_.is_running()) {
+            client_.set_audio_muted(mac_user_muted_);
+            client_.request_keyframe();
+        }
+        LOGI("set_background_paused -> false");
     }
 }
 
