@@ -62,6 +62,9 @@ interface AppConfigExport {
   customShortcutsRaw: string;
   gestureTwoFingerTap: boolean;
   gestureThreeFinger: boolean;
+  autoQuality?: boolean;
+  clipboardAutoPull?: boolean;
+  autoRotateVirtualDisplay?: boolean;
 }
 
 @Entry
@@ -219,11 +222,13 @@ struct Index {
   private rotateRenegTimer: number = -1;
   private lowFpsSamples: number = 0;
   private refreshingQuality: boolean = false;
+  private sessionRenderScaleOverride: number = 0;
   private lastQualityPacketGaps: number = -1;
   private lastQualitySrtpBad: number = -1;
   @State clipboardAutoPull: boolean = false;
   private clipboardSyncTimer: number = -1;
   private clipboardSyncBusy: boolean = false;
+  private clipboardAutoSyncNotified: boolean = false;
   private lastSyncedRemoteClip: string = '';
   @State macFsProgressText: string = '';
   @State failedUploadCount: number = 0;
@@ -260,7 +265,8 @@ struct Index {
   private repeatDelayTimer: number = -1;
   private repeatIntervalTimer: number = -1;
   private shouldAutoReconnect: boolean = false;
-  private pageVisible: boolean = true;
+  private pageVisible: boolean = false;
+  private uiReady: boolean = false;
   private reconnectTimer: number = -1;
   private reconnectAttempts: number = 0;
   private readonly maxReconnectAttempts: number = 3;
@@ -336,7 +342,6 @@ struct Index {
       this.loadPreferences();
       this.registerImeHeightListener();
       this.processPendingIncomingShares();
-      this.handlePendingPairLink();
       this.startInboxPolling();
       this.startClipboardSync();
       this.probeHomeHostsOnline();
@@ -344,9 +349,14 @@ struct Index {
 
   onPageShow(): void {
     this.pageVisible = true;
+    this.uiReady = true;
     try { macshare.setBackgroundPaused(false); } catch (_eBg) {}
     this.processPendingIncomingShares();
-    this.handlePendingPairLink();
+    setTimeout(() => {
+      if (this.pageVisible && this.uiReady) {
+        this.handlePendingPairLink();
+      }
+    }, 80);
     if (!this.connected && !this.sshActive) {
       this.probeHomeHostsOnline();
     }
@@ -422,12 +432,12 @@ struct Index {
     this.lowFpsSamples++;
     if (this.lowFpsSamples < 6) return;
     this.lowFpsSamples = 0;
-    if (this.renderScale <= 0.5) return;
-    const next = this.renderScale > 0.9 ? 0.75 : 0.5;
-    this.renderScale = next;
-    this.savePreferences();
-    this.logConnection(`帧率过低且丢包增长，自动降档: 渲染清晰度 ${Math.round(next * 100)}%`);
-    this.showToast(`画质流畅度偏低，自动降至 ${Math.round(next * 100)}% 清晰度并重连...`, 2500);
+    const curScale = this.sessionRenderScaleOverride > 0 ? this.sessionRenderScaleOverride : this.renderScale;
+    if (curScale <= 0.5) return;
+    const next = curScale > 0.9 ? 0.75 : 0.5;
+    this.sessionRenderScaleOverride = next;
+    this.logConnection(`帧率过低且丢包增长，本会话临时降档: 渲染清晰度 ${Math.round(next * 100)}%`);
+    this.showToast(`画质流畅度偏低，本会话临时降至 ${Math.round(next * 100)}% 清晰度并重连...`, 2500);
     this.scheduleQualityReconnect();
   }
 
@@ -770,11 +780,18 @@ struct Index {
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
-    const txt = await MacFileClient.getClipboardText(h, tok);
+    this.clipboardSyncBusy = true;
+    let txt = '';
+    try {
+      txt = await MacFileClient.getClipboardText(h, tok);
+    } finally {
+      this.clipboardSyncBusy = false;
+    }
     if (!txt) {
       this.showToast('电脑剪贴板暂无文字');
       return;
     }
+    this.lastSyncedRemoteClip = txt;
     try {
       const pb = pasteboard.getSystemPasteboard();
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
@@ -804,7 +821,16 @@ struct Index {
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
-    const ok = await MacFileClient.setClipboardText(h, tok, txt);
+    this.clipboardSyncBusy = true;
+    let ok = false;
+    try {
+      ok = await MacFileClient.setClipboardText(h, tok, txt);
+    } finally {
+      this.clipboardSyncBusy = false;
+    }
+    if (ok) {
+      this.lastSyncedRemoteClip = txt;
+    }
     this.showToast(ok ? `已发送到电脑剪贴板 (${txt.length} 字)` : '发送剪贴板失败');
   }
 
@@ -2731,12 +2757,17 @@ struct Index {
     this.showSwitcher = false;
     this.activeMacHostKey = `${this.username.trim()}@${this.host.trim()}`;
     macshare.setAudioMuted(this.audioMuted);
+    if (!isAutoRetry) {
+      this.sessionRenderScaleOverride = 0;
+    }
+    const effectiveScale = (isAutoRetry && this.sessionRenderScaleOverride > 0)
+      ? this.sessionRenderScaleOverride : this.renderScale;
     const ok = macshare.connect(
       this.host.trim(),
       this.username.trim(),
       this.password,
       this.codec,
-      this.renderScale,
+      effectiveScale,
       this.useVirtualDisplay,
       this.enableAudio,
       this.enableUdpLog
@@ -3192,15 +3223,22 @@ struct Index {
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!tok || !MacFileClient.hasPinnedCert(h)) return;
     this.clipboardSyncBusy = true;
-    const txt = await MacFileClient.getClipboardText(h, tok);
-    this.clipboardSyncBusy = false;
+    let txt = '';
+    try {
+      txt = await MacFileClient.getClipboardText(h, tok);
+    } finally {
+      this.clipboardSyncBusy = false;
+    }
     if (!txt || txt === this.lastSyncedRemoteClip) return;
     this.lastSyncedRemoteClip = txt;
     try {
       const pb = pasteboard.getSystemPasteboard();
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
       await pb.setData(data);
-      this.showToast(`已自动同步电脑剪贴板 (${txt.length} 字)`, 1500);
+      if (!this.clipboardAutoSyncNotified) {
+        this.clipboardAutoSyncNotified = true;
+        this.showToast(`已自动同步电脑剪贴板 (${txt.length} 字)`, 1500);
+      }
     } catch (_e) {}
   }
 
@@ -3231,6 +3269,7 @@ struct Index {
   }
 
   private async handlePendingPairLink(): Promise<void> {
+    if (!this.uiReady || !this.pageVisible) return;
     if (this.pendingPairSeq <= this.lastHandledPairSeq) return;
     const raw = AppStorage.get<string>('pendingPairUri') || '';
     if (!raw) return;
@@ -3258,7 +3297,7 @@ struct Index {
 
   private async exportConfig(): Promise<void> {
     const cfg: AppConfigExport = {
-      version: 1,
+      version: 2,
       voiceAutoSend: this.voiceAutoSend,
       voicePostProcess: this.voicePostProcess,
       voicePunctCmd: this.voicePunctCmd,
@@ -3267,7 +3306,10 @@ struct Index {
       quickSnippetsRaw: this.quickSnippetsRaw,
       customShortcutsRaw: this.customShortcutsRaw,
       gestureTwoFingerTap: this.gestureTwoFingerTap,
-      gestureThreeFinger: this.gestureThreeFinger
+      gestureThreeFinger: this.gestureThreeFinger,
+      autoQuality: this.autoQuality,
+      clipboardAutoPull: this.clipboardAutoPull,
+      autoRotateVirtualDisplay: this.autoRotateVirtualDisplay
     };
     try {
       const pb = pasteboard.getSystemPasteboard();
@@ -3295,7 +3337,7 @@ struct Index {
     }
     try {
       const cfg = JSON.parse(raw) as AppConfigExport;
-      if (!cfg || cfg.version !== 1) {
+      if (!cfg || (cfg.version !== 1 && cfg.version !== 2)) {
         this.showToast('配置格式不支持');
         return;
       }
@@ -3308,6 +3350,14 @@ struct Index {
       if (typeof cfg.customShortcutsRaw === 'string') this.customShortcutsRaw = cfg.customShortcutsRaw;
       if (typeof cfg.gestureTwoFingerTap === 'boolean') this.gestureTwoFingerTap = cfg.gestureTwoFingerTap;
       if (typeof cfg.gestureThreeFinger === 'boolean') this.gestureThreeFinger = cfg.gestureThreeFinger;
+      if (typeof cfg.autoQuality === 'boolean') this.autoQuality = cfg.autoQuality;
+      if (typeof cfg.autoRotateVirtualDisplay === 'boolean') this.autoRotateVirtualDisplay = cfg.autoRotateVirtualDisplay;
+      if (typeof cfg.clipboardAutoPull === 'boolean') {
+        this.clipboardAutoPull = cfg.clipboardAutoPull;
+        this.clipboardAutoSyncNotified = false;
+        this.lastSyncedRemoteClip = '';
+        this.startClipboardSync();
+      }
       this.savePreferences();
       this.showToast('配置已导入');
     } catch (_e) {
@@ -3329,7 +3379,9 @@ struct Index {
     this.gestureTwoFingerTap = true;
     this.gestureThreeFinger = true;
     this.autoQuality = true;
+    this.autoRotateVirtualDisplay = true;
     this.clipboardAutoPull = false;
+    this.clipboardAutoSyncNotified = false;
     this.stopClipboardSync();
     this.savePreferences();
     this.showToast('已恢复语音/手势/快捷默认设置');
@@ -4095,6 +4147,7 @@ struct Index {
 
   private doDisconnectAll(): void {
     this.shouldAutoReconnect = false;
+    this.sessionRenderScaleOverride = 0;
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
     this.clearRotateRenegTimer();
@@ -4591,6 +4644,7 @@ struct Index {
       },
       onClipboardAutoPullChanged: (_isOn: boolean) => {
         this.lastSyncedRemoteClip = '';
+        this.clipboardAutoSyncNotified = false;
         this.savePreferences();
         this.startClipboardSync();
       },
