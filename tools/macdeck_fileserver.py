@@ -449,7 +449,8 @@ def make_handler(cfg):
                     return
                 else:
                     try:
-                        r = subprocess.run(["pbpaste"], capture_output=True, timeout=3)
+                        utf8_env = {**os.environ, "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
+                        r = subprocess.run(["pbpaste"], capture_output=True, timeout=3, env=utf8_env)
                         txt = r.stdout.decode("utf-8", errors="replace")
                         self._send_json(200, {"text": txt})
                     except Exception as e:
@@ -593,7 +594,8 @@ def make_handler(cfg):
                     if not isinstance(txt, str) or not txt:
                         self._send_json(400, {"ok": False, "error": "剪贴板文本为空"})
                         return
-                    r = subprocess.run(["pbcopy"], input=txt.encode("utf-8"), timeout=3)
+                    utf8_env = {**os.environ, "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
+                    r = subprocess.run(["pbcopy"], input=txt.encode("utf-8"), timeout=3, env=utf8_env)
                     if r.returncode != 0:
                         self._send_json(500, {"ok": False, "error": "pbcopy 写入失败"})
                         return

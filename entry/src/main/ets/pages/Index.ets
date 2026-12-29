@@ -220,6 +220,7 @@ struct Index {
   @State autoRotateVirtualDisplay: boolean = true;
   private lastOrientationLandscape: boolean | null = null;
   private rotateRenegTimer: number = -1;
+  private pendingRotateAdapt: boolean = false;
   private lowFpsSamples: number = 0;
   private refreshingQuality: boolean = false;
   private sessionRenderScaleOverride: number = 0;
@@ -357,6 +358,12 @@ struct Index {
         this.handlePendingPairLink();
       }
     }, 80);
+    if (this.connected && !this.sshActive && this.activeSessionKind === 'mac' &&
+      this.useVirtualDisplay && this.autoRotateVirtualDisplay && this.screenW > 0 && this.screenH > 0) {
+      if (Math.abs(this.screenW / this.screenH - this.videoAspect) > 0.12) {
+        this.scheduleRotateRenegotiate();
+      }
+    }
     if (!this.connected && !this.sshActive) {
       this.probeHomeHostsOnline();
     }
@@ -495,10 +502,17 @@ struct Index {
     this.rotateRenegTimer = setTimeout(() => {
       this.rotateRenegTimer = -1;
       if (!this.connected || this.sshActive || this.activeSessionKind !== 'mac') return;
-      if (!this.useVirtualDisplay || !this.autoRotateVirtualDisplay) return;
-      if (!this.pageVisible || this.refreshingQuality) return;
+      if (!this.useVirtualDisplay || !this.autoRotateVirtualDisplay) {
+        this.pendingRotateAdapt = false;
+        return;
+      }
+      if (!this.pageVisible || this.refreshingQuality) {
+        this.pendingRotateAdapt = true;
+        return;
+      }
       if (this.screenW <= 0 || this.screenH <= 0) return;
       const newAspect = this.screenW / this.screenH;
+      this.pendingRotateAdapt = false;
       if (Math.abs(newAspect - this.videoAspect) < 0.12) return;
       // Seamless in-place resize: updating videoAspect triggers XComponent on_surface_changed -> 0x1d resize (no disconnect flash)
       this.videoAspect = newAspect;
@@ -801,12 +815,45 @@ struct Index {
     }
   }
 
+  private async readPhoneClipboardText(): Promise<string> {
+    const pb = pasteboard.getSystemPasteboard();
+    const data = await pb.getData();
+    if (!data) return '';
+    try {
+      const primary = data.getPrimaryText();
+      if (primary && primary.length > 0) return primary;
+    } catch (_e) {}
+    try {
+      const html = data.getPrimaryHtml();
+      if (html && html.length > 0) {
+        return html
+          .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+          .replace(/<[^>]+>/g, '')
+          .replace(/&nbsp;/g, ' ')
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&amp;/g, '&')
+          .replace(/&quot;/g, '"')
+          .trim();
+      }
+    } catch (_e2) {}
+    try {
+      const count = data.getRecordCount();
+      for (let i = 0; i < count; i++) {
+        const rec = data.getRecord(i);
+        if (rec && rec.plainText && rec.plainText.length > 0) {
+          return rec.plainText;
+        }
+      }
+    } catch (_e3) {}
+    return '';
+  }
+
   private async pushLanClipboard(): Promise<void> {
     let txt = '';
     try {
-      const pb = pasteboard.getSystemPasteboard();
-      const data = await pb.getData();
-      txt = data ? data.getPrimaryText() : '';
+      txt = await this.readPhoneClipboardText();
     } catch (_e) {
       this.showToast('未获剪贴板权限或读取失败');
       return;
@@ -1919,12 +1966,10 @@ struct Index {
     macshare.sshSend(seq);
   }
 
-  private pasteToSsh(): void {
+  private async pasteToSsh(): Promise<void> {
     if (!this.sshConnected) return;
     try {
-      const pb = pasteboard.getSystemPasteboard();
-      const data = pb.getDataSync();
-      const txt = data ? data.getPrimaryText() : '';
+      const txt = await this.readPhoneClipboardText();
       if (txt && txt.length > 0) {
         macshare.sshSend(txt);
         this.showToast(`已粘贴到终端 (${txt.length}字)`);
@@ -2780,6 +2825,10 @@ struct Index {
       this.panY = 0;
       this.startPolling();
       this.startInboxPolling();
+      if (this.pendingRotateAdapt) {
+        this.pendingRotateAdapt = false;
+        this.scheduleRotateRenegotiate();
+      }
       this.logConnection(`连接 Mac ${this.host.trim()}`);
       if (this.enableAudio && this.audioMuted) {
         this.showToast('已默认静音，点顶部 🔇 可开启声音');
@@ -4147,6 +4196,7 @@ struct Index {
   private doDisconnectAll(): void {
     this.shouldAutoReconnect = false;
     this.sessionRenderScaleOverride = 0;
+    this.pendingRotateAdapt = false;
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
     this.clearRotateRenegTimer();
@@ -4452,24 +4502,62 @@ struct Index {
     this.showToast(`已推送到 Mac 剪贴板 (${this.textDraft.length}字)`);
   }
 
-  private pushPhoneClipboardToMac(): void {
+  private async pushPhoneClipboardToMac(): Promise<void> {
+    let txt = '';
     try {
-      const pb = pasteboard.getSystemPasteboard();
-      const data = pb.getDataSync();
-      const txt = data ? data.getPrimaryText() : '';
-      if (txt && txt.length > 0) {
-        if (txt.length <= 300) {
-          macshare.sendText(txt);
-          this.showToast(`已直接输入剪贴板内容 (${txt.length}字)`);
-        } else {
-          macshare.sendClipboard(txt);
-          this.showToast(`手机剪贴板已发给远端 (${txt.length}字)`);
-        }
-      } else {
-        this.showToast('手机剪贴板为空');
-      }
+      txt = await this.readPhoneClipboardText();
     } catch (_e) {
       this.showToast('读取手机剪贴板失败');
+      return;
+    }
+    if (!txt || txt.length === 0) {
+      this.showToast('手机剪贴板为空');
+      return;
+    }
+    const normalized = txt.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const hasNewline = normalized.indexOf('\n') >= 0;
+    const isMultiOrLong = hasNewline || normalized.length > 80;
+
+    if (!isMultiOrLong) {
+      macshare.sendText(normalized);
+      this.showToast(`已输入剪贴板 (${normalized.length}字)`);
+      return;
+    }
+
+    // 多行（含回车）或长文本：走剪贴板写入 + ⌘V / Ctrl+V 整段粘贴，避免逐字模拟回车误提交/截断
+    const h = this.getActiveFsHost();
+    const tok = h ? (this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__')) : '';
+    let companionOk = false;
+    if (h && tok && MacFileClient.hasPinnedCert(h)) {
+      this.clipboardSyncBusy = true;
+      try {
+        companionOk = await MacFileClient.setClipboardText(h, tok, normalized);
+      } finally {
+        this.clipboardSyncBusy = false;
+      }
+      if (companionOk) {
+        this.lastSyncedRemoteClip = normalized;
+      }
+    }
+
+    if (this.activeSessionKind === 'mac') {
+      macshare.sendClipboard(normalized);
+      setTimeout(() => {
+        if (this.connected && !this.readOnly && this.activeSessionKind === 'mac') {
+          macshare.sendKeyTap(0x0076, 1); // ⌘V
+        }
+      }, 120);
+      this.showToast(`已整段粘贴 (${normalized.length}字)`);
+    } else if (companionOk) {
+      setTimeout(() => {
+        if (this.connected && !this.readOnly && this.activeSessionKind === 'rdp') {
+          macshare.sendKeyTap(0x0076, 4); // Ctrl+V
+        }
+      }, 120);
+      this.showToast(`已通过剪贴板粘贴 (${normalized.length}字)`);
+    } else {
+      macshare.sendText(normalized);
+      this.showToast(`已逐字输入 (${normalized.length}字，配对文件服务可整段粘贴)`);
     }
   }
 
@@ -5701,8 +5789,8 @@ struct Index {
           .onTouch((e: TouchEvent) => this.handleVideoTouch(e))
       }
 
-      // 已连接：顶部状态与快捷控制栏
-      if (this.connected && this.showTopBar) {
+      // 已连接：顶部状态与快捷控制栏（重连过渡期保持显示，避免控件瞬隐）
+      if ((this.connected || this.isRefreshingReconnect) && this.showTopBar) {
         Row({ space: 6 }) {
           if (this.showStatsHud) {
             Text(this.statsText)
@@ -5863,7 +5951,7 @@ struct Index {
         .width('100%')
         .padding({ left: 10, right: 10, top: 8, bottom: 8 })
         .backgroundColor('#CC111827')
-      } else if (this.connected) {
+      } else if (this.connected || this.isRefreshingReconnect) {
         Row({ space: 6 }) {
           Blank()
           if (this.enableAudio) {
@@ -5955,7 +6043,7 @@ struct Index {
       }
 
       // 向日葵风屏幕虚拟鼠标（可拖动、左键/滚轮/右键/拖选锁）
-      if (this.connected && this.showVirtualMouse) {
+      if ((this.connected || this.isRefreshingReconnect) && this.showVirtualMouse) {
         VirtualMouseOverlay({
           vMouseX: this.vMouseX,
           vMouseY: this.vMouseY,
@@ -6000,7 +6088,7 @@ struct Index {
       }
 
       // 浮动悬浮虚拟键盘（3 态：0=右边缘小巧半透明把手 / 1=底部精简实用悬浮胶囊 / 2=完整3模式全键盘）
-      if (this.connected) {
+      if (this.connected || this.isRefreshingReconnect) {
         if (this.kbDockMode === 0) {
           // 状态 0: 右边缘小巧高对比贴边把手（白底/黑底画面均一眼可见，触摸不穿透）
           Row() {

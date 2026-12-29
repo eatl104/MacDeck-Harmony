@@ -590,7 +590,12 @@ void AppleHpClient::send_text_utf8(const std::string& text) {
             continue;
         }
 
-        if (cp == '\n' || cp == '\r') {
+        if (cp == '\r') {
+            if (i < text.size() && text[i] == '\n') {
+                i += 1; // Treat CRLF as a single Return
+            }
+            send_key_tap(0xFF0D, 0); // Return
+        } else if (cp == '\n') {
             send_key_tap(0xFF0D, 0); // Return
         } else if (cp == '\t') {
             send_key_tap(0xFF09, 0); // Tab

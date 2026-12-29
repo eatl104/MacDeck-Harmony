@@ -694,8 +694,15 @@ void RdpClient::drain_inputs_on_worker(rdp_freerdp* inst) {
             }
             case RdpInputOp::Kind::kText: {
                 auto u16 = utf8_to_utf16(op.text);
-                for (uint16_t ch : u16) {
-                    if (ch == '\n' || ch == '\r') {
+                for (size_t idx = 0; idx < u16.size(); ++idx) {
+                    uint16_t ch = u16[idx];
+                    if (ch == '\r') {
+                        if (idx + 1 < u16.size() && u16[idx + 1] == '\n') {
+                            ++idx; // Treat CRLF as a single Return
+                        }
+                        freerdp_input_send_keyboard_event(inst->input, KBD_FLAGS_DOWN, 0x1C);
+                        freerdp_input_send_keyboard_event(inst->input, KBD_FLAGS_RELEASE, 0x1C);
+                    } else if (ch == '\n') {
                         freerdp_input_send_keyboard_event(inst->input, KBD_FLAGS_DOWN, 0x1C);
                         freerdp_input_send_keyboard_event(inst->input, KBD_FLAGS_RELEASE, 0x1C);
                     } else {
