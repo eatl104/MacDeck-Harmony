@@ -89,6 +89,14 @@ interface InboxResponse {
 
 interface ClipboardTextResponse {
   text?: string;
+  changed?: boolean;
+  rev?: string;
+}
+
+export interface ClipboardPollResult {
+  changed: boolean;
+  rev: string;
+  text: string;
 }
 
 export const MAC_FILE_SERVER_PORT: number = 15910;
@@ -723,6 +731,41 @@ export class MacFileClient {
       return '';
     } catch (_e) {
       return '';
+    } finally {
+      req.destroy();
+    }
+  }
+
+  static async getClipboardTextIfChanged(host: string, token: string, sinceRev: string,
+                                         port?: number): Promise<ClipboardPollResult> {
+    if (!host.trim() || !token.trim()) return { changed: false, rev: sinceRev, text: '' };
+    if (!MacFileClient.hasPinnedCert(host)) return { changed: false, rev: sinceRev, text: '' };
+    const req = http.createHttp();
+    try {
+      const opts: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        header: { 'X-MacDeck-Token': token },
+        connectTimeout: 2000,
+        readTimeout: 3000,
+        expectDataType: http.HttpDataType.STRING
+      };
+      MacFileClient.applyTlsOptions(host, opts, false);
+      const q = sinceRev ? `&since=${encodeURIComponent(sinceRev)}` : '';
+      const res = await req.request(`${MacFileClient.baseUrl(host, port)}/api/clipboard?type=text${q}`, opts);
+      if (res.responseCode === 200 && typeof res.result === 'string') {
+        const parsed = JSON.parse(res.result) as ClipboardTextResponse;
+        if (parsed.changed === false) {
+          return { changed: false, rev: parsed.rev ? parsed.rev : sinceRev, text: '' };
+        }
+        return {
+          changed: true,
+          rev: parsed.rev ? parsed.rev : '',
+          text: parsed.text ? parsed.text : ''
+        };
+      }
+      return { changed: false, rev: sinceRev, text: '' };
+    } catch (_e) {
+      return { changed: false, rev: sinceRev, text: '' };
     } finally {
       req.destroy();
     }

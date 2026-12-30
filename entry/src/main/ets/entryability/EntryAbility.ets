@@ -10,6 +10,7 @@ export interface IncomingShareItem {
 
 export default class EntryAbility extends UIAbility {
   private shareSeq: number = 0;
+  private shareTextSeq: number = 0;
   private pairSeq: number = 0;
 
   private handlePairDeepLink(want: Want): boolean {
@@ -33,10 +34,15 @@ export default class EntryAbility extends UIAbility {
     systemShare.getSharedData(want).then((data: systemShare.SharedData) => {
       const records = data.getRecords();
       const items: IncomingShareItem[] = [];
+      const texts: string[] = [];
       for (let i = 0; i < records.length; i++) {
         const rec = records[i];
         if (rec.uri) {
           items.push({ uri: rec.uri, title: rec.title || '' });
+        } else if (rec.content && rec.content.length > 0) {
+          texts.push(rec.content);
+        } else if (rec.description && rec.description.length > 0) {
+          texts.push(rec.description);
         }
       }
       if (items.length === 0 && want.uri) {
@@ -46,6 +52,10 @@ export default class EntryAbility extends UIAbility {
         this.shareSeq++;
         AppStorage.setOrCreate('pendingShareItems', JSON.stringify(items));
         AppStorage.setOrCreate('pendingShareSeq', this.shareSeq);
+      } else if (texts.length > 0) {
+        this.shareTextSeq++;
+        AppStorage.setOrCreate('pendingShareText', texts.join('\n'));
+        AppStorage.setOrCreate('pendingShareTextSeq', this.shareTextSeq);
       }
     }).catch(() => {
       if (want.uri) {
@@ -53,6 +63,13 @@ export default class EntryAbility extends UIAbility {
         this.shareSeq++;
         AppStorage.setOrCreate('pendingShareItems', JSON.stringify(items));
         AppStorage.setOrCreate('pendingShareSeq', this.shareSeq);
+      } else if (want.parameters) {
+        const rawText = want.parameters['ohos.extra.param.key.contentText'];
+        if (typeof rawText === 'string' && rawText.length > 0) {
+          this.shareTextSeq++;
+          AppStorage.setOrCreate('pendingShareText', rawText);
+          AppStorage.setOrCreate('pendingShareTextSeq', this.shareTextSeq);
+        }
       }
     });
   }

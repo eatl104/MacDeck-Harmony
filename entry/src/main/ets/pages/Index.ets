@@ -9,7 +9,7 @@ import { fileIo, picker } from '@kit.CoreFileKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { SecureVault } from '../utils/SecureVault';
 import { VoiceInputController, VoiceStartOptions } from '../utils/VoiceInput';
-import { MacCertPinResult, MacFileClient, MacInboxItem, MacTransferRecord } from '../utils/MacFileClient';
+import { ClipboardPollResult, MacCertPinResult, MacFileClient, MacInboxItem, MacTransferRecord } from '../utils/MacFileClient';
 import { IncomingShareItem } from '../entryability/EntryAbility';
 import {
   DiscoveredMac,
@@ -162,6 +162,8 @@ struct Index {
   @State shareUploadStatus: string = '';
   @StorageProp('pendingShareSeq') @Watch('onIncomingShareChanged') incomingShareSeq: number = 0;
   private lastHandledShareSeq: number = 0;
+  @StorageProp('pendingShareTextSeq') @Watch('onIncomingShareTextChanged') incomingShareTextSeq: number = 0;
+  private lastHandledShareTextSeq: number = 0;
   @StorageProp('pendingPairSeq') @Watch('onPairDeepLinkChanged') pendingPairSeq: number = 0;
   private lastHandledPairSeq: number = 0;
   @State connectionLog: string[] = [];
@@ -226,11 +228,15 @@ struct Index {
   private sessionRenderScaleOverride: number = 0;
   private lastQualityPacketGaps: number = -1;
   private lastQualitySrtpBad: number = -1;
-  @State clipboardAutoPull: boolean = false;
+  @State clipboardAutoPull: boolean = true;
   private clipboardSyncTimer: number = -1;
   private clipboardSyncBusy: boolean = false;
   private clipboardAutoSyncNotified: boolean = false;
   private lastSyncedRemoteClip: string = '';
+  private lastRemoteClipRev: string = '';
+  @State showResumePastePill: boolean = false;
+  private resumePastePillTimer: number = -1;
+  private hadBackgrounded: boolean = false;
   @State macFsProgressText: string = '';
   @State failedUploadCount: number = 0;
   @State showQuickTypeBar: boolean = false; // 悬浮胶囊上方的快捷打字输入条
@@ -343,6 +349,7 @@ struct Index {
       this.loadPreferences();
       this.registerImeHeightListener();
       this.processPendingIncomingShares();
+      this.processPendingIncomingShareText();
       this.startInboxPolling();
       this.startClipboardSync();
       this.probeHomeHostsOnline();
@@ -353,6 +360,13 @@ struct Index {
     this.uiReady = true;
     try { macshare.setBackgroundPaused(false); } catch (_eBg) {}
     this.processPendingIncomingShares();
+    this.processPendingIncomingShareText();
+    if (this.hadBackgrounded) {
+      this.hadBackgrounded = false;
+      if (this.connected && !this.sshActive && !this.readOnly) {
+        this.triggerResumePastePill();
+      }
+    }
     setTimeout(() => {
       if (this.pageVisible && this.uiReady) {
         this.handlePendingPairLink();
@@ -380,6 +394,8 @@ struct Index {
 
   onPageHide(): void {
     this.pageVisible = false;
+    this.hadBackgrounded = true;
+    this.hideResumePastePill();
     if (this.voiceListening || this.showVoiceBar) {
       this.cancelVoiceInput();
     }
@@ -893,6 +909,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.stopClipboardSync();
+    this.hideResumePastePill();
     if (this.prefSaveTimer !== -1) {
       clearTimeout(this.prefSaveTimer);
       this.prefSaveTimer = -1;
@@ -1108,7 +1125,7 @@ struct Index {
       this.gestureThreeFinger = this.pref.getSync('gestureThreeFinger', true) as boolean;
       this.autoQuality = this.pref.getSync('autoQuality', true) as boolean;
       this.autoRotateVirtualDisplay = this.pref.getSync('autoRotateVirtualDisplay', true) as boolean;
-      this.clipboardAutoPull = this.pref.getSync('clipboardAutoPull', false) as boolean;
+      this.clipboardAutoPull = this.pref.getSync('clipboardAutoPullV2', true) as boolean;
       const rawVoiceHist = this.pref.getSync('voiceHistory', '[]') as string;
       try {
         const parsedVoiceHist = JSON.parse(rawVoiceHist) as string[];
@@ -1248,7 +1265,7 @@ struct Index {
       this.pref.putSync('gestureThreeFinger', this.gestureThreeFinger);
       this.pref.putSync('autoQuality', this.autoQuality);
       this.pref.putSync('autoRotateVirtualDisplay', this.autoRotateVirtualDisplay);
-      this.pref.putSync('clipboardAutoPull', this.clipboardAutoPull);
+      this.pref.putSync('clipboardAutoPullV2', this.clipboardAutoPull);
       this.pref.putSync('connectionLog', JSON.stringify(this.connectionLog.slice(0, 30)));
       this.pref.putSync('transferHistory', JSON.stringify(this.transferHistory.slice(0, 30)));
       this.pref.putSync('macFsPorts', JSON.stringify(MacFileClient.exportHostPorts()));
@@ -3256,13 +3273,31 @@ struct Index {
     }
   }
 
+  private triggerResumePastePill(): void {
+    this.hideResumePastePill();
+    this.showResumePastePill = true;
+    this.resumePastePillTimer = setTimeout(() => {
+      this.resumePastePillTimer = -1;
+      this.showResumePastePill = false;
+    }, 4500);
+  }
+
+  private hideResumePastePill(): void {
+    if (this.resumePastePillTimer !== -1) {
+      clearTimeout(this.resumePastePillTimer);
+      this.resumePastePillTimer = -1;
+    }
+    this.showResumePastePill = false;
+  }
+
   private startClipboardSync(): void {
     this.stopClipboardSync();
     if (!this.clipboardAutoPull) return;
     this.clipboardSyncTimer = setInterval(() => {
       if (!this.pageVisible || !this.clipboardAutoPull) return;
+      if (!this.connected && !this.showFileModal) return;
       this.pollRemoteClipboardForSync();
-    }, 4000);
+    }, 2000);
   }
 
   private async pollRemoteClipboardForSync(): Promise<void> {
@@ -3272,21 +3307,24 @@ struct Index {
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!tok || !MacFileClient.hasPinnedCert(h)) return;
     this.clipboardSyncBusy = true;
-    let txt = '';
+    let res: ClipboardPollResult = { changed: false, rev: this.lastRemoteClipRev, text: '' };
     try {
-      txt = await MacFileClient.getClipboardText(h, tok);
+      res = await MacFileClient.getClipboardTextIfChanged(h, tok, this.lastRemoteClipRev);
     } finally {
       this.clipboardSyncBusy = false;
     }
-    if (!txt || txt === this.lastSyncedRemoteClip) return;
-    this.lastSyncedRemoteClip = txt;
+    if (res.rev) {
+      this.lastRemoteClipRev = res.rev;
+    }
+    if (!res.changed || !res.text || res.text === this.lastSyncedRemoteClip) return;
+    this.lastSyncedRemoteClip = res.text;
     try {
       const pb = pasteboard.getSystemPasteboard();
-      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, res.text);
       await pb.setData(data);
       if (!this.clipboardAutoSyncNotified) {
         this.clipboardAutoSyncNotified = true;
-        this.showToast(`已自动同步电脑剪贴板 (${txt.length} 字)`, 1500);
+        this.showToast(`已开启实时剪贴板同步 (${res.text.length}字)`, 1500);
       }
     } catch (_e) {}
   }
@@ -3427,11 +3465,79 @@ struct Index {
     this.gestureThreeFinger = true;
     this.autoQuality = true;
     this.autoRotateVirtualDisplay = true;
-    this.clipboardAutoPull = false;
+    this.clipboardAutoPull = true;
     this.clipboardAutoSyncNotified = false;
-    this.stopClipboardSync();
+    this.lastRemoteClipRev = '';
+    this.startClipboardSync();
     this.savePreferences();
     this.showToast('已恢复语音/手势/快捷默认设置');
+  }
+
+  private onIncomingShareTextChanged(): void {
+    this.processPendingIncomingShareText();
+  }
+
+  private async processPendingIncomingShareText(): Promise<void> {
+    if (this.incomingShareTextSeq <= this.lastHandledShareTextSeq) return;
+    const raw = AppStorage.get<string>('pendingShareText') || '';
+    if (!raw) return;
+    this.lastHandledShareTextSeq = this.incomingShareTextSeq;
+    AppStorage.setOrCreate('pendingShareText', '');
+    const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    if (!normalized) return;
+
+    // 优先发送到当前活动或已配对的电脑剪贴板（无需先建立远程桌面）
+    let targetHost = this.getActiveFsHost();
+    let targetLabel = targetHost;
+    let tok = targetHost ? (this.macFsToken.trim() || SecureVault.loadPassword(targetHost, '__macfs_token__')) : '';
+    if (!targetHost || !tok || !MacFileClient.hasPinnedCert(targetHost)) {
+      targetHost = '';
+      tok = '';
+      for (let i = 0; i < this.recentHosts.length; i++) {
+        const h = this.recentHosts[i].host.trim();
+        const t = SecureVault.loadPassword(h, '__macfs_token__');
+        if (h && t && MacFileClient.hasPinnedCert(h)) {
+          targetHost = h;
+          targetLabel = this.recentHosts[i].alias || h;
+          tok = t;
+          break;
+        }
+      }
+      if (!targetHost) {
+        for (let i = 0; i < this.rdpHosts.length; i++) {
+          const h = this.rdpHosts[i].host.trim();
+          const t = SecureVault.loadPassword(h, '__macfs_token__');
+          if (h && t && MacFileClient.hasPinnedCert(h)) {
+            targetHost = h;
+            targetLabel = this.rdpHosts[i].alias || h;
+            tok = t;
+            break;
+          }
+        }
+      }
+    }
+
+    let ok = false;
+    if (targetHost && tok) {
+      this.clipboardSyncBusy = true;
+      try {
+        ok = await MacFileClient.setClipboardText(targetHost, tok, normalized);
+      } finally {
+        this.clipboardSyncBusy = false;
+      }
+      if (ok) {
+        this.lastSyncedRemoteClip = normalized;
+      }
+    }
+    if (!ok && this.connected && this.activeSessionKind === 'mac') {
+      ok = macshare.sendClipboard(normalized);
+      targetLabel = 'Mac';
+    }
+    if (ok) {
+      this.showToast(`已发送到 ${targetLabel} 剪贴板 (${normalized.length}字)，电脑按 ⌘V / Ctrl+V 粘贴`, 3500);
+    } else {
+      this.showToast('未找到已配对的电脑，请先配对安全文件服务或连接远程桌面', 3500);
+    }
   }
 
   private onIncomingShareChanged(): void {
@@ -4196,6 +4302,7 @@ struct Index {
     this.shouldAutoReconnect = false;
     this.sessionRenderScaleOverride = 0;
     this.pendingRotateAdapt = false;
+    this.hideResumePastePill();
     this.clearReconnectTimer();
     this.clearRefreshReconnectTimer();
     this.clearRotateRenegTimer();
@@ -4275,6 +4382,14 @@ struct Index {
     macshare.sendKeyTap(k.keysym, extraMods);
     if (this.stickyMods !== 0) {
       this.releaseAllStickyMods();
+    }
+    // 按下 ⌘C / Ctrl+C 后 350ms 立即同步远端剪贴板到手机
+    if (this.clipboardAutoPull && k.keysym === 0x0063 && (k.mod === 1 || k.mod === 4)) {
+      setTimeout(() => {
+        if (this.pageVisible && this.clipboardAutoPull) {
+          this.pollRemoteClipboardForSync();
+        }
+      }, 350);
     }
   }
 
@@ -5826,6 +5941,21 @@ struct Index {
                 .backgroundColor('#0F766E')
                 .onClick(() => this.openFileModal())
 
+              if (!this.readOnly) {
+                PasteButton({ text: PasteDescription.PASTE })
+                  .height(28)
+                  .fontSize(11)
+                  .backgroundColor('#2563EB')
+                  .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+                    if (result === PasteButtonOnClickResult.SUCCESS) {
+                      this.hideResumePastePill();
+                      this.pushPhoneClipboardToMac();
+                    } else {
+                      this.showToast('未获剪贴板权限');
+                    }
+                  })
+              }
+
               Button(this.aliveSessionCount() > 1 ? `切换(${this.aliveSessionCount()})` : '切换')
                 .fontSize(11)
                 .height(28)
@@ -5984,6 +6114,39 @@ struct Index {
         .width('100%')
         .padding({ left: 8, right: 8, top: 6 })
         .hitTestBehavior(HitTestMode.Transparent)
+      }
+
+      // 切回前台自动浮出的 1 步「粘贴到电脑」安全胶囊（4.5 秒自动消失）
+      if (this.showResumePastePill && this.connected && !this.sshActive && !this.readOnly) {
+        Row({ space: 6 }) {
+          Text('📋 粘到电脑')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#F8FAFC')
+          PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+            .height(30)
+            .fontSize(12)
+            .backgroundColor('#2563EB')
+            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+              this.hideResumePastePill();
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.pushPhoneClipboardToMac();
+              } else {
+                this.showToast('未获剪贴板权限');
+              }
+            })
+          Text('✕')
+            .fontSize(13)
+            .fontColor('#94A3B8')
+            .padding({ left: 4, right: 4, top: 4, bottom: 4 })
+            .onClick(() => this.hideResumePastePill())
+        }
+        .padding({ left: 12, right: 8, top: 6, bottom: 6 })
+        .borderRadius(22)
+        .backgroundColor('#E60F172A')
+        .border({ width: 1, color: '#603B82F6' })
+        .shadow({ radius: 14, color: '#66000000', offsetX: 0, offsetY: 4 })
+        .position({ x: Math.max(12, this.screenW - 224), y: this.showTopBar ? 54 : 16 })
       }
 
       // 未连接屏幕共享且未开启 SSH：浅色现代「远程主机 / 设置」首页（无缝重连过渡期不闪白首页）

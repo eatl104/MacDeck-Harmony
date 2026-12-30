@@ -452,7 +452,12 @@ def make_handler(cfg):
                         utf8_env = {**os.environ, "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
                         r = subprocess.run(["pbpaste"], capture_output=True, timeout=3, env=utf8_env)
                         txt = r.stdout.decode("utf-8", errors="replace")
-                        self._send_json(200, {"text": txt})
+                        rev = hashlib.sha256(r.stdout).hexdigest()[:16] if r.stdout else ""
+                        since = qs.get("since", [""])[0]
+                        if since and since == rev:
+                            self._send_json(200, {"changed": False, "rev": rev})
+                        else:
+                            self._send_json(200, {"changed": True, "rev": rev, "text": txt})
                     except Exception as e:
                         self._send_json(500, {"error": str(e)})
                     return

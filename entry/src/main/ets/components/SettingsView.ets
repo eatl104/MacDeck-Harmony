@@ -491,7 +491,7 @@ export struct SettingsView {
         Row() {
           Column({ space: 2 }) {
             Text('自动同步电脑剪贴板到手机').fontSize(14).fontColor('#111827').fontWeight(FontWeight.Medium)
-            Text('开启后每 4 秒拉取一次远端剪贴板变化并覆盖手机剪贴板').fontSize(11).fontColor('#6B7280')
+            Text('默认开启，会话中每 2 秒增量检测远端剪贴板变化并静默同步到手机').fontSize(11).fontColor('#6B7280')
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.clipboardAutoPull })
             .selectedColor('#0A59F7')
