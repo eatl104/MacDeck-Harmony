@@ -835,6 +835,7 @@ struct Index {
           .replace(/&gt;/g, '>')
           .replace(/&amp;/g, '&')
           .replace(/&quot;/g, '"')
+          .replace(/&#39;|&apos;/g, '\'')
           .trim();
       }
     } catch (_e2) {}
@@ -3372,9 +3373,7 @@ struct Index {
   private async importConfig(): Promise<void> {
     let raw = '';
     try {
-      const pb = pasteboard.getSystemPasteboard();
-      const data = await pb.getData();
-      raw = data ? data.getPrimaryText() : '';
+      raw = await this.readPhoneClipboardText();
     } catch (_e) {
       this.showToast('读取剪贴板失败');
       return;
@@ -4503,6 +4502,10 @@ struct Index {
   }
 
   private async pushPhoneClipboardToMac(): Promise<void> {
+    if (this.readOnly) {
+      this.showToast('当前为只读模式，无法粘贴输入');
+      return;
+    }
     let txt = '';
     try {
       txt = await this.readPhoneClipboardText();
@@ -4541,16 +4544,20 @@ struct Index {
     }
 
     if (this.activeSessionKind === 'mac') {
-      macshare.sendClipboard(normalized);
+      const clipOk = companionOk ? true : macshare.sendClipboard(normalized);
+      if (!clipOk) {
+        this.showToast('文本过大，请配对 Mac 安全文件服务后再粘贴', 3000);
+        return;
+      }
       setTimeout(() => {
-        if (this.connected && !this.readOnly && this.activeSessionKind === 'mac') {
+        if (this.pageVisible && this.connected && !this.readOnly && this.activeSessionKind === 'mac') {
           macshare.sendKeyTap(0x0076, 1); // ⌘V
         }
       }, 120);
       this.showToast(`已整段粘贴 (${normalized.length}字)`);
     } else if (companionOk) {
       setTimeout(() => {
-        if (this.connected && !this.readOnly && this.activeSessionKind === 'rdp') {
+        if (this.pageVisible && this.connected && !this.readOnly && this.activeSessionKind === 'rdp') {
           macshare.sendKeyTap(0x0076, 4); // Ctrl+V
         }
       }, 120);

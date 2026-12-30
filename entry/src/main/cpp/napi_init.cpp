@@ -276,12 +276,13 @@ napi_value NapiSendClipboard(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1]{};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool ok = false;
     if (argc >= 1) {
-        macshare::AppController::instance().send_clipboard(get_utf8(env, args[0]));
+        ok = macshare::AppController::instance().send_clipboard(get_utf8(env, args[0]));
     }
-    napi_value undef;
-    napi_get_undefined(env, &undef);
-    return undef;
+    napi_value ret;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
 }
 
 napi_value NapiSendClipboardImageFd(napi_env env, napi_callback_info info) {

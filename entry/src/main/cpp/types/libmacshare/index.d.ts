@@ -66,7 +66,7 @@ export const sendKeyTap: (keysym: number, modMask?: number) => void;
 
 export const sendText: (text: string) => void;
 
-export const sendClipboard: (text: string) => void;
+export const sendClipboard: (text: string) => boolean;
 
 export const sendClipboardImageFd: (localFd: number) => boolean;
 

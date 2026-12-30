@@ -95,6 +95,14 @@ bool AppController::connect(const ConnectConfig& in_cfg) {
                 waiting_for_keyframe_.store(true);
                 return;
             }
+            if (au.codec != active_codec_) {
+                active_codec_ = au.codec;
+                auto st = client_.stats();
+                uint32_t w = st.canvas_w > 0 ? st.canvas_w : surf_w_;
+                uint32_t h = st.canvas_h > 0 ? st.canvas_h : surf_h_;
+                decoder_.start(au.codec, w, h);
+                waiting_for_keyframe_.store(true);
+            }
             if (waiting_for_keyframe_.load()) {
                 if (au.is_codec_config) {
                     decoder_.push_access_unit(au);
@@ -104,13 +112,6 @@ bool AppController::connect(const ConnectConfig& in_cfg) {
                     return;
                 }
                 waiting_for_keyframe_.store(false);
-            }
-            if (au.codec != active_codec_) {
-                active_codec_ = au.codec;
-                auto st = client_.stats();
-                uint32_t w = st.canvas_w > 0 ? st.canvas_w : surf_w_;
-                uint32_t h = st.canvas_h > 0 ? st.canvas_h : surf_h_;
-                decoder_.start(au.codec, w, h);
             }
             decoder_.push_access_unit(au);
         },
@@ -283,12 +284,12 @@ void AppController::send_text(const std::string& text) {
     }
 }
 
-void AppController::send_clipboard(const std::string& text) {
+bool AppController::send_clipboard(const std::string& text) {
     if (active_mode_.load() == ActiveDesktopMode::kRdp) {
         rdp_client_.send_text_utf8(text);
-    } else {
-        client_.send_clipboard_utf8(text);
+        return true;
     }
+    return client_.send_clipboard_utf8(text);
 }
 
 bool AppController::send_clipboard_image_fd(int local_fd) {
@@ -317,7 +318,7 @@ void AppController::request_keyframe() {
 
 void AppController::set_background_paused(bool paused) {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
-    background_paused_.store(paused);
+    bool was_paused = background_paused_.exchange(paused);
     if (paused) {
         // Keep network sessions alive but stop decoding/rendering and mute audio to save battery/CPU
 #ifdef __OHOS__
@@ -333,16 +334,20 @@ void AppController::set_background_paused(bool paused) {
 #ifdef __OHOS__
         if (active_mode_.load() == ActiveDesktopMode::kRdp && native_window_) {
             rdp_client_.set_native_window(native_window_);
-            rdp_client_.request_refresh();
+            if (was_paused) {
+                rdp_client_.request_refresh();
+            }
         }
 #endif
         if (active_mode_.load() == ActiveDesktopMode::kMac && client_.is_running()) {
             client_.set_audio_muted(mac_user_muted_);
-            if (waiting_for_keyframe_.load()) {
+            if (was_paused) {
+                // Gate on a fresh IDR keyframe only when actually resuming from background pause
+                waiting_for_keyframe_.store(true);
                 client_.request_keyframe();
             }
         }
-        LOGI("set_background_paused -> false");
+        LOGI("set_background_paused -> false (was_paused=%d)", was_paused ? 1 : 0);
     }
 }
 

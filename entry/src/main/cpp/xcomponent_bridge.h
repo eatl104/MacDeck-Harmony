@@ -34,7 +34,7 @@ public:
     void send_key_event(uint32_t keysym, bool down);
     void send_key_tap(uint32_t keysym, uint32_t mod_mask);
     void send_text(const std::string& text);
-    void send_clipboard(const std::string& text);
+    bool send_clipboard(const std::string& text);
     bool send_clipboard_image_fd(int local_fd);
     std::string get_server_clipboard();
     AppleHpClient::ClipboardImageInfo get_server_clipboard_image_info();
