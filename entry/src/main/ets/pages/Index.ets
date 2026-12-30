@@ -843,6 +843,10 @@ struct Index {
       if (primary && primary.length > 0) return primary;
     } catch (_e) {}
     try {
+      const uri = data.getPrimaryUri();
+      if (uri && uri.length > 0) return uri;
+    } catch (_eUri) {}
+    try {
       const html = data.getPrimaryHtml();
       if (html && html.length > 0) {
         return html
@@ -864,6 +868,23 @@ struct Index {
         const rec = data.getRecord(i);
         if (rec && rec.plainText && rec.plainText.length > 0) {
           return rec.plainText;
+        }
+        if (rec && rec.uri && rec.uri.length > 0) {
+          return rec.uri;
+        }
+        if (rec && rec.htmlText && rec.htmlText.length > 0) {
+          const stripped = rec.htmlText
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+            .replace(/<[^>]+>/g, '')
+            .replace(/&nbsp;/g, ' ')
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&amp;/g, '&')
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;|&apos;/g, '\'')
+            .trim();
+          if (stripped.length > 0) return stripped;
         }
       }
     } catch (_e3) {}

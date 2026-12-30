@@ -38,15 +38,23 @@ export default class EntryAbility extends UIAbility {
       for (let i = 0; i < records.length; i++) {
         const rec = records[i];
         if (rec.uri) {
-          items.push({ uri: rec.uri, title: rec.title || '' });
+          if (rec.uri.startsWith('http://') || rec.uri.startsWith('https://')) {
+            texts.push(rec.uri);
+          } else {
+            items.push({ uri: rec.uri, title: rec.title || '' });
+          }
         } else if (rec.content && rec.content.length > 0) {
           texts.push(rec.content);
         } else if (rec.description && rec.description.length > 0) {
           texts.push(rec.description);
         }
       }
-      if (items.length === 0 && want.uri) {
-        items.push({ uri: want.uri, title: '' });
+      if (items.length === 0 && texts.length === 0 && want.uri) {
+        if (want.uri.startsWith('http://') || want.uri.startsWith('https://')) {
+          texts.push(want.uri);
+        } else {
+          items.push({ uri: want.uri, title: '' });
+        }
       }
       if (items.length > 0) {
         this.shareSeq++;
