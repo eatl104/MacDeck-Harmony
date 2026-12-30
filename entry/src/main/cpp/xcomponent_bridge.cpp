@@ -286,6 +286,7 @@ void AppController::send_text(const std::string& text) {
 
 bool AppController::send_clipboard(const std::string& text) {
     if (active_mode_.load() == ActiveDesktopMode::kRdp) {
+        if (!rdp_client_.is_running()) return false;
         rdp_client_.send_text_utf8(text);
         return true;
     }

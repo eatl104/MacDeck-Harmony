@@ -230,8 +230,9 @@ struct Index {
   private lastQualitySrtpBad: number = -1;
   @State clipboardAutoPull: boolean = true;
   private clipboardSyncTimer: number = -1;
-  private clipboardSyncBusy: boolean = false;
+  private clipboardBusyCount: number = 0;
   private clipboardAutoSyncNotified: boolean = false;
+  private clipboardSyncBaselineNeeded: boolean = true;
   private lastSyncedRemoteClip: string = '';
   private lastRemoteClipRev: string = '';
   @State showResumePastePill: boolean = false;
@@ -363,6 +364,8 @@ struct Index {
     this.processPendingIncomingShareText();
     if (this.hadBackgrounded) {
       this.hadBackgrounded = false;
+      // 切回前台时重新建基线，绝不用电脑旧剪贴板覆盖用户在其他 App 刚复制的手机剪贴板
+      this.clipboardSyncBaselineNeeded = true;
       if (this.connected && !this.sshActive && !this.readOnly) {
         this.triggerResumePastePill();
       }
@@ -809,12 +812,12 @@ struct Index {
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
-    this.clipboardSyncBusy = true;
+    this.clipboardBusyCount++;
     let txt = '';
     try {
       txt = await MacFileClient.getClipboardText(h, tok);
     } finally {
-      this.clipboardSyncBusy = false;
+      this.clipboardBusyCount = Math.max(0, this.clipboardBusyCount - 1);
     }
     if (!txt) {
       this.showToast('电脑剪贴板暂无文字');
@@ -884,12 +887,12 @@ struct Index {
     const h = this.getActiveFsHost();
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!h || !tok) return;
-    this.clipboardSyncBusy = true;
+    this.clipboardBusyCount++;
     let ok = false;
     try {
       ok = await MacFileClient.setClipboardText(h, tok, txt);
     } finally {
-      this.clipboardSyncBusy = false;
+      this.clipboardBusyCount = Math.max(0, this.clipboardBusyCount - 1);
     }
     if (ok) {
       this.lastSyncedRemoteClip = txt;
@@ -3294,27 +3297,34 @@ struct Index {
     this.stopClipboardSync();
     if (!this.clipboardAutoPull) return;
     this.clipboardSyncTimer = setInterval(() => {
-      if (!this.pageVisible || !this.clipboardAutoPull) return;
-      if (!this.connected && !this.showFileModal) return;
+      if (!this.pageVisible || !this.clipboardAutoPull || !this.connected) return;
       this.pollRemoteClipboardForSync();
     }, 2000);
   }
 
-  private async pollRemoteClipboardForSync(): Promise<void> {
-    if (this.clipboardSyncBusy) return;
+  private async pollRemoteClipboardForSync(forceApply: boolean = false): Promise<void> {
+    if (this.clipboardBusyCount > 0) return;
     const h = this.getActiveFsHost();
     if (!h) return;
     const tok = this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__');
     if (!tok || !MacFileClient.hasPinnedCert(h)) return;
-    this.clipboardSyncBusy = true;
+    this.clipboardBusyCount++;
     let res: ClipboardPollResult = { changed: false, rev: this.lastRemoteClipRev, text: '' };
     try {
       res = await MacFileClient.getClipboardTextIfChanged(h, tok, this.lastRemoteClipRev);
     } finally {
-      this.clipboardSyncBusy = false;
+      this.clipboardBusyCount = Math.max(0, this.clipboardBusyCount - 1);
     }
     if (res.rev) {
       this.lastRemoteClipRev = res.rev;
+    }
+    // 首次启动或刚从其他 App 切回前台时仅记录远端基线，不覆盖用户手机上刚复制的内容
+    if (this.clipboardSyncBaselineNeeded && !forceApply) {
+      this.clipboardSyncBaselineNeeded = false;
+      if (res.text) {
+        this.lastSyncedRemoteClip = res.text;
+      }
+      return;
     }
     if (!res.changed || !res.text || res.text === this.lastSyncedRemoteClip) return;
     this.lastSyncedRemoteClip = res.text;
@@ -3324,7 +3334,7 @@ struct Index {
       await pb.setData(data);
       if (!this.clipboardAutoSyncNotified) {
         this.clipboardAutoSyncNotified = true;
-        this.showToast(`已开启实时剪贴板同步 (${res.text.length}字)`, 1500);
+        this.showToast(`已同步电脑剪贴板 (${res.text.length}字)`, 1500);
       }
     } catch (_e) {}
   }
@@ -3519,11 +3529,11 @@ struct Index {
 
     let ok = false;
     if (targetHost && tok) {
-      this.clipboardSyncBusy = true;
+      this.clipboardBusyCount++;
       try {
         ok = await MacFileClient.setClipboardText(targetHost, tok, normalized);
       } finally {
-        this.clipboardSyncBusy = false;
+        this.clipboardBusyCount = Math.max(0, this.clipboardBusyCount - 1);
       }
       if (ok) {
         this.lastSyncedRemoteClip = normalized;
@@ -4383,11 +4393,14 @@ struct Index {
     if (this.stickyMods !== 0) {
       this.releaseAllStickyMods();
     }
-    // 按下 ⌘C / Ctrl+C 后 350ms 立即同步远端剪贴板到手机
-    if (this.clipboardAutoPull && k.keysym === 0x0063 && (k.mod === 1 || k.mod === 4)) {
+    // 仅按当前平台匹配复制快捷键（Mac ⌘C / Windows Ctrl+C），避免 Mac 终端 Ctrl+C 误触发
+    const isCopyShortcut = k.keysym === 0x0063 &&
+      ((this.activeSessionKind === 'mac' && k.mod === 1) || (this.activeSessionKind === 'rdp' && k.mod === 4));
+    if (this.clipboardAutoPull && isCopyShortcut) {
       setTimeout(() => {
-        if (this.pageVisible && this.clipboardAutoPull) {
-          this.pollRemoteClipboardForSync();
+        if (this.pageVisible && this.connected && this.clipboardAutoPull) {
+          this.clipboardSyncBaselineNeeded = false;
+          this.pollRemoteClipboardForSync(true);
         }
       }, 350);
     }
@@ -4647,11 +4660,11 @@ struct Index {
     const tok = h ? (this.macFsToken.trim() || SecureVault.loadPassword(h, '__macfs_token__')) : '';
     let companionOk = false;
     if (h && tok && MacFileClient.hasPinnedCert(h)) {
-      this.clipboardSyncBusy = true;
+      this.clipboardBusyCount++;
       try {
         companionOk = await MacFileClient.setClipboardText(h, tok, normalized);
       } finally {
-        this.clipboardSyncBusy = false;
+        this.clipboardBusyCount = Math.max(0, this.clipboardBusyCount - 1);
       }
       if (companionOk) {
         this.lastSyncedRemoteClip = normalized;

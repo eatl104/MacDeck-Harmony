@@ -574,7 +574,24 @@ public class MacDeckWinServer
                             t.SetApartmentState(ApartmentState.STA);
                             t.Start();
                             t.Join(2000);
-                            SendJson(ssl, 200, new { ok = true, text = clipText });
+                            string rev = "";
+                            if (!string.IsNullOrEmpty(clipText))
+                            {
+                                using (var sha = System.Security.Cryptography.SHA256.Create())
+                                {
+                                    byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(clipText));
+                                    rev = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant().Substring(0, 16);
+                                }
+                            }
+                            string since = qs.ContainsKey("since") ? qs["since"] : "";
+                            if (!string.IsNullOrEmpty(since) && since == rev)
+                            {
+                                SendJson(ssl, 200, new { ok = true, changed = false, rev = rev });
+                            }
+                            else
+                            {
+                                SendJson(ssl, 200, new { ok = true, changed = true, rev = rev, text = clipText });
+                            }
                             return;
                         }
                     }
