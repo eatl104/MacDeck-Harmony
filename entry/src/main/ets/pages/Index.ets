@@ -45,6 +45,12 @@ interface QuickSnippet {
   text: string;
 }
 
+interface HomeClipTarget {
+  host: string;
+  label: string;
+  paired: boolean;
+}
+
 interface MacUploadTask {
   uri: string;
   name: string;
@@ -101,6 +107,7 @@ struct Index {
   private prefSaveTimer: number = -1;
   @State showPanel: boolean = false; // 会话中弹出设置弹窗
   @State homeTab: number = 0; // 0=远程主机首页, 1=设置页
+  @State homeClipTargetHost: string = '';
   @State searchQuery: string = '';
   @State showHostModal: boolean = false;
   @State editingHostIndex: number = -1;
@@ -4902,6 +4909,130 @@ struct Index {
     })
   }
 
+  private getHomeClipTargets(): HomeClipTarget[] {
+    const pairedList: HomeClipTarget[] = [];
+    const otherList: HomeClipTarget[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < this.recentHosts.length; i++) {
+      const h = this.recentHosts[i].host.trim();
+      if (!h || seen.has(h)) continue;
+      seen.add(h);
+      const isPaired = !!SecureVault.loadPassword(h, '__macfs_token__') && MacFileClient.hasPinnedCert(h);
+      const t: HomeClipTarget = { host: h, label: this.recentHosts[i].alias || h, paired: isPaired };
+      if (isPaired) pairedList.push(t); else otherList.push(t);
+    }
+    for (let i = 0; i < this.rdpHosts.length; i++) {
+      const h = this.rdpHosts[i].host.trim();
+      if (!h || seen.has(h)) continue;
+      seen.add(h);
+      const isPaired = !!SecureVault.loadPassword(h, '__macfs_token__') && MacFileClient.hasPinnedCert(h);
+      const t: HomeClipTarget = { host: h, label: this.rdpHosts[i].alias || h, paired: isPaired };
+      if (isPaired) pairedList.push(t); else otherList.push(t);
+    }
+    return pairedList.concat(otherList);
+  }
+
+  private getSelectedHomeClipTarget(): HomeClipTarget | null {
+    const list = this.getHomeClipTargets();
+    if (list.length === 0) return null;
+    if (this.homeClipTargetHost) {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].host === this.homeClipTargetHost) return list[i];
+      }
+    }
+    return list[0];
+  }
+
+  private getSelectedHomeClipHost(): string {
+    const t = this.getSelectedHomeClipTarget();
+    return t ? t.host : '';
+  }
+
+  private getSelectedHomeClipLabel(): string {
+    const t = this.getSelectedHomeClipTarget();
+    return t ? t.label : '';
+  }
+
+  private cycleHomeClipTarget(): void {
+    const list = this.getHomeClipTargets();
+    if (list.length <= 1) return;
+    const cur = this.getSelectedHomeClipTarget();
+    let idx = 0;
+    if (cur) {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].host === cur.host) {
+          idx = (i + 1) % list.length;
+          break;
+        }
+      }
+    }
+    this.homeClipTargetHost = list[idx].host;
+  }
+
+  private async pullClipboardFromHomeHost(target: HomeClipTarget): Promise<void> {
+    const tok = SecureVault.loadPassword(target.host, '__macfs_token__');
+    if (!tok || !MacFileClient.hasPinnedCert(target.host)) {
+      this.showToast(`请先配对 ${target.label} 的安全文件服务`);
+      this.openLanFileModal(target.host, target.label);
+      return;
+    }
+    this.clipboardBusyCount++;
+    let txt = '';
+    try {
+      txt = await MacFileClient.getClipboardText(target.host, tok);
+    } finally {
+      this.clipboardBusyCount = Math.max(0, this.clipboardBusyCount - 1);
+    }
+    if (!txt) {
+      this.showToast(`${target.label} 剪贴板为空或服务未在线`);
+      return;
+    }
+    this.lastSyncedRemoteClip = txt;
+    try {
+      const pb = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
+      await pb.setData(data);
+      const preview = txt.replace(/\s+/g, ' ').slice(0, 24);
+      this.showToast(`已读取 ${target.label} (${txt.length}字): ${preview}${txt.length > 24 ? '…' : ''}`, 2500);
+    } catch (_e) {
+      this.showToast('写入手机剪贴板失败');
+    }
+  }
+
+  private async pushClipboardToHomeHost(target: HomeClipTarget): Promise<void> {
+    const tok = SecureVault.loadPassword(target.host, '__macfs_token__');
+    if (!tok || !MacFileClient.hasPinnedCert(target.host)) {
+      this.showToast(`请先配对 ${target.label} 的安全文件服务`);
+      this.openLanFileModal(target.host, target.label);
+      return;
+    }
+    let txt = '';
+    try {
+      txt = await this.readPhoneClipboardText();
+    } catch (_e) {
+      this.showToast('读取手机剪贴板失败');
+      return;
+    }
+    if (!txt) {
+      this.showToast('手机剪贴板为空');
+      return;
+    }
+    const normalized = txt.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    this.clipboardBusyCount++;
+    let ok = false;
+    try {
+      ok = await MacFileClient.setClipboardText(target.host, tok, normalized);
+    } finally {
+      this.clipboardBusyCount = Math.max(0, this.clipboardBusyCount - 1);
+    }
+    if (ok) {
+      this.lastSyncedRemoteClip = normalized;
+      this.showToast(`已推送到 ${target.label} 剪贴板 (${normalized.length}字)`, 2500);
+    } else {
+      this.showToast(`推送失败，请确认 ${target.label} 文件服务在线`);
+    }
+  }
+
   // 首页 Tab 0: 远程主机（简洁卡片列表 + 搜索 + 局域网发现 + FAB 添加）
   @Builder
   HomeHostTab() {
@@ -4969,6 +5100,80 @@ struct Index {
       .borderRadius(23)
       .backgroundColor('#FFFFFF')
       .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
+
+      // 首页快捷剪贴板卡片（无需连接远程桌面，一键读取/推送剪贴板）
+      if (this.getSelectedHomeClipTarget() !== null) {
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text('📋 快捷剪贴板')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#111827')
+              .layoutWeight(1)
+
+            Row({ space: 5 }) {
+              Column()
+                .width(7)
+                .height(7)
+                .borderRadius(4)
+                .backgroundColor(this.onlineHosts[this.getSelectedHomeClipHost()] ? '#10B981' : '#9CA3AF')
+              Text(this.getSelectedHomeClipLabel())
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#374151')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 140 })
+              if (this.getHomeClipTargets().length > 1) {
+                Text('⇄')
+                  .fontSize(12)
+                  .fontColor('#0A59F7')
+              }
+            }
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(14)
+            .backgroundColor('#F3F4F6')
+            .onClick(() => this.cycleHomeClipTarget())
+          }
+          .width('100%')
+
+          Row({ space: 10 }) {
+            Button('↓ 读取电脑剪贴板')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .height(38)
+              .layoutWeight(1)
+              .borderRadius(19)
+              .fontColor('#FFFFFF')
+              .backgroundColor('#059669')
+              .onClick(() => {
+                const t = this.getSelectedHomeClipTarget();
+                if (t) this.pullClipboardFromHomeHost(t);
+              })
+
+            PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+              .height(38)
+              .fontSize(13)
+              .padding({ left: 18, right: 18 })
+              .backgroundColor('#0A59F7')
+              .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+                if (result === PasteButtonOnClickResult.SUCCESS) {
+                  const t = this.getSelectedHomeClipTarget();
+                  if (t) this.pushClipboardToHomeHost(t);
+                } else {
+                  this.showToast('未获剪贴板权限');
+                }
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+        .borderRadius(18)
+        .backgroundColor('#FFFFFF')
+        .shadow({ radius: 10, color: '#0A000000', offsetX: 0, offsetY: 2 })
+      }
 
       // Mac 屏幕共享主机分组卡片
       Column({ space: 12 }) {
