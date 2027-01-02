@@ -160,3 +160,5 @@ export const sftpRemove: (remotePath: string, isDir: boolean) => boolean;
 export const sftpCancel: () => void;
 
 export const sftpGetStatus: () => SftpStatus;
+
+export const sendWolPacket: (macAddress: string, hostIp?: string) => boolean;

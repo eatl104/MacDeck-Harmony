@@ -1,4 +1,5 @@
 import { speechRecognizer } from '@kit.CoreSpeechKit';
+import { audio } from '@kit.AudioKit';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 
 export interface VoiceCallbacks {
@@ -40,6 +41,12 @@ export class VoiceInputController {
   private activeOpts: VoiceStartOptions = {};
   private startTiers: speechRecognizer.StartParams[] = [];
   private pendingTier: number = -1;
+  private capturer: audio.AudioCapturer | null = null;
+  private usePcmMode: boolean = false;
+  private pcmStreaming: boolean = false;
+  private pcmPreBuffer: Uint8Array[] = [];
+  private pcmPreBufferBytes: number = 0;
+  private readonly maxPreBufferBytes: number = 20480; // ~640ms @ 16kHz 16-bit mono
 
   isListening(): boolean {
     return this.listening;
@@ -62,9 +69,91 @@ export class VoiceInputController {
     return out;
   }
 
+  private async stopCapturer(): Promise<void> {
+    this.pcmStreaming = false;
+    this.usePcmMode = false;
+    this.pcmPreBuffer = [];
+    this.pcmPreBufferBytes = 0;
+    const cap = this.capturer;
+    this.capturer = null;
+    if (!cap) return;
+    try {
+      cap.off('readData');
+    } catch (_e1) {}
+    try {
+      await cap.stop();
+    } catch (_e2) {}
+    try {
+      await cap.release();
+    } catch (_e3) {}
+  }
+
+  private writePcmChunkToEngine(chunk: Uint8Array): void {
+    if (!this.engine || !this.sessionId || !this.listening || !this.pcmStreaming) return;
+    const frameSize = 1280; // 40ms @ 16kHz 16-bit mono
+    let offset = 0;
+    while (offset < chunk.byteLength) {
+      const end = Math.min(offset + frameSize, chunk.byteLength);
+      const slice = chunk.subarray(offset, end);
+      const copy = new Uint8Array(slice.byteLength);
+      copy.set(slice);
+      try {
+        this.engine.writeAudio(this.sessionId, copy);
+      } catch (_e) {
+        break;
+      }
+      offset = end;
+    }
+  }
+
+  private async startPcmCapturer(): Promise<boolean> {
+    await this.stopCapturer();
+    try {
+      const streamInfo: audio.AudioStreamInfo = {
+        samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
+        channels: audio.AudioChannel.CHANNEL_1,
+        sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+        encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
+      };
+      const capturerInfo: audio.AudioCapturerInfo = {
+        source: audio.SourceType.SOURCE_TYPE_VOICE_RECOGNITION,
+        capturerFlags: 0
+      };
+      const cap = await audio.createAudioCapturer({
+        streamInfo: streamInfo,
+        capturerInfo: capturerInfo
+      });
+      this.capturer = cap;
+      this.pcmPreBuffer = [];
+      this.pcmPreBufferBytes = 0;
+      this.pcmStreaming = false;
+      cap.on('readData', (buf: ArrayBuffer) => {
+        if (!buf || buf.byteLength === 0) return;
+        const bytes = new Uint8Array(buf.byteLength);
+        bytes.set(new Uint8Array(buf));
+        if (this.pcmStreaming && this.listening) {
+          this.writePcmChunkToEngine(bytes);
+        } else {
+          this.pcmPreBuffer.push(bytes);
+          this.pcmPreBufferBytes += bytes.byteLength;
+          while (this.pcmPreBufferBytes > this.maxPreBufferBytes && this.pcmPreBuffer.length > 1) {
+            const dropped = this.pcmPreBuffer.shift();
+            if (dropped) this.pcmPreBufferBytes -= dropped.byteLength;
+          }
+        }
+      });
+      await cap.start();
+      return true;
+    } catch (_e) {
+      await this.stopCapturer();
+      return false;
+    }
+  }
+
   private notifyEnd(): void {
     if (this.endedSent) return;
     this.endedSent = true;
+    this.stopCapturer();
     if (this.cbs) this.cbs.onEnd();
   }
 
@@ -272,8 +361,17 @@ export class VoiceInputController {
           let retried = false;
           while (this.pendingTier + 1 < this.startTiers.length) {
             this.pendingTier += 1;
+            const nextParams = this.startTiers[this.pendingTier];
+            const nextMode = nextParams.extraParams ? nextParams.extraParams['recognitionMode'] : 0;
+            if (nextMode === 0 && this.usePcmMode) {
+              this.stopCapturer();
+            }
             try {
-              eng.startListening(this.startTiers[this.pendingTier]);
+              eng.startListening(nextParams);
+              if (nextMode === 1 && this.capturer) {
+                this.usePcmMode = true;
+                this.pcmStreaming = true;
+              }
               retried = true;
               break;
             } catch (_retryErr) {}
@@ -282,6 +380,7 @@ export class VoiceInputController {
         }
         this.pendingTier = -1;
         this.listening = false;
+        this.stopCapturer();
         const merged = this.mergeText(this.committedText, this.currentPartial);
         if (!this.finalSent && merged.length > 0 && this.cbs) {
           this.finalSent = true;
@@ -309,12 +408,12 @@ export class VoiceInputController {
     );
 
     const isLong = this.activeMode === 'long';
-    const buildStartParams = (tier: number): speechRecognizer.StartParams => {
+    const buildStartParams = (tier: number, recMode: number): speechRecognizer.StartParams => {
       // tier 0: mode-appropriate params + sessionGeneralLexicon
       // tier 1: mode-appropriate params without lexicon
       // tier 2: minimal safe params
       const startExtra: Record<string, Object> = {
-        'recognitionMode': 0
+        'recognitionMode': recMode
       };
       if (tier <= 1) {
         if (isLong) {
@@ -336,26 +435,60 @@ export class VoiceInputController {
     };
 
     try {
+      // Start PCM AudioCapturer immediately so the first ~300-640ms of speech are pre-buffered
+      const pcmReady = await this.startPcmCapturer();
       eng.setListener(listener);
-      this.startTiers = [buildStartParams(0), buildStartParams(1), buildStartParams(2)];
+      if (pcmReady) {
+        this.startTiers = [
+          buildStartParams(0, 1),
+          buildStartParams(1, 1),
+          buildStartParams(0, 0),
+          buildStartParams(1, 0),
+          buildStartParams(2, 0)
+        ];
+      } else {
+        this.startTiers = [
+          buildStartParams(0, 0),
+          buildStartParams(1, 0),
+          buildStartParams(2, 0)
+        ];
+      }
       this.pendingTier = -1;
       let started = false;
       while (this.pendingTier + 1 < this.startTiers.length) {
         this.pendingTier += 1;
+        const p = this.startTiers[this.pendingTier];
+        const recMode = p.extraParams ? p.extraParams['recognitionMode'] : 0;
+        if (recMode === 0 && this.capturer) {
+          await this.stopCapturer();
+        }
         try {
-          eng.startListening(this.startTiers[this.pendingTier]);
+          eng.startListening(p);
+          this.usePcmMode = (recMode === 1 && this.capturer !== null);
           started = true;
           break;
         } catch (_tierErr) {}
       }
       if (!started) {
         this.pendingTier = -1;
+        await this.stopCapturer();
         throw new Error('startListening failed');
       }
       this.listening = true;
+      if (this.usePcmMode) {
+        this.pcmStreaming = true;
+        // Flush pre-buffered PCM so the very first spoken syllable is never clipped
+        const queued = this.pcmPreBuffer.slice();
+        this.pcmPreBuffer = [];
+        this.pcmPreBufferBytes = 0;
+        for (let i = 0; i < queued.length; i++) {
+          this.writePcmChunkToEngine(queued[i]);
+        }
+      }
       cbs.onStart();
     } catch (_e) {
       this.listening = false;
+      await this.stopCapturer();
       cbs.onError('启动语音识别失败');
       this.notifyEnd();
     }
@@ -365,6 +498,7 @@ export class VoiceInputController {
     if (!this.listening) return;
     this.pendingTier = -1;
     this.listening = false;
+    this.stopCapturer();
     try {
       if (this.engine && this.sessionId) {
         this.engine.finish(this.sessionId);
@@ -377,6 +511,7 @@ export class VoiceInputController {
   cancel(): void {
     this.pendingTier = -1;
     this.listening = false;
+    this.stopCapturer();
     try {
       if (this.engine && this.sessionId) {
         this.engine.cancel(this.sessionId);

@@ -5,7 +5,13 @@
 
 #include <napi/native_api.h>
 #include <ace/xcomponent/native_interface_xcomponent.h>
+#include <arpa/inet.h>
+#include <cctype>
+#include <cstring>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace {
 
@@ -658,6 +664,76 @@ napi_value NapiSftpGetStatus(napi_env env, napi_callback_info /*info*/) {
 
 } // namespace
 
+napi_value NapiSendWolPacket(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string mac_str = argc >= 1 ? get_utf8(env, args[0]) : "";
+    std::string host_ip = argc >= 2 ? get_utf8(env, args[1]) : "";
+
+    uint8_t mac[6]{};
+    int hex_count = 0;
+    int hi = -1;
+    for (char ch : mac_str) {
+        int v = -1;
+        if (ch >= '0' && ch <= '9') v = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') v = 10 + (ch - 'a');
+        else if (ch >= 'A' && ch <= 'F') v = 10 + (ch - 'A');
+        else continue;
+        if (hi < 0) {
+            hi = v;
+        } else {
+            if (hex_count < 6) {
+                mac[hex_count] = static_cast<uint8_t>((hi << 4) | v);
+            }
+            hex_count++;
+            hi = -1;
+        }
+    }
+
+    bool sent = false;
+    if (hex_count == 6 && hi < 0) {
+        uint8_t pkt[102];
+        std::memset(pkt, 0xFF, 6);
+        for (int i = 0; i < 16; ++i) {
+            std::memcpy(pkt + 6 + i * 6, mac, 6);
+        }
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd >= 0) {
+            int bcast = 1;
+            ::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
+            auto send_to_ip = [&](const char* ip_str, uint16_t port) {
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_port = htons(port);
+                if (::inet_pton(AF_INET, ip_str, &dst.sin_addr) == 1) {
+                    if (::sendto(fd, pkt, sizeof(pkt), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) ==
+                        static_cast<ssize_t>(sizeof(pkt))) {
+                        sent = true;
+                    }
+                }
+            };
+            send_to_ip("255.255.255.255", 9);
+            send_to_ip("255.255.255.255", 7);
+            // Also send directed subnet broadcast (<a.b.c>.255) when hostIp is IPv4
+            in_addr addr{};
+            if (!host_ip.empty() && ::inet_pton(AF_INET, host_ip.c_str(), &addr) == 1) {
+                uint32_t ip_h = ntohl(addr.s_addr);
+                uint32_t sub_bcast = htonl((ip_h & 0xFFFFFF00u) | 0x000000FFu);
+                char bcast_str[INET_ADDRSTRLEN]{};
+                if (::inet_ntop(AF_INET, &sub_bcast, bcast_str, sizeof(bcast_str))) {
+                    send_to_ip(bcast_str, 9);
+                }
+            }
+            ::close(fd);
+        }
+    }
+
+    napi_value ret;
+    napi_get_boolean(env, sent, &ret);
+    return ret;
+}
+
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
@@ -698,6 +774,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"sftpRemove", nullptr, NapiSftpRemove, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sftpCancel", nullptr, NapiSftpCancel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sftpGetStatus", nullptr, NapiSftpGetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sendWolPacket", nullptr, NapiSendWolPacket, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 

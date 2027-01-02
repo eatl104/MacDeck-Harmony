@@ -4,6 +4,11 @@ export interface QuickKey {
   mod: number; // bit0=Cmd, bit1=Opt, bit2=Ctrl, bit3=Shift
 }
 
+export interface QuickSnippet {
+  label: string;
+  text: string;
+}
+
 export interface HostProfile {
   alias?: string;
   host: string;
@@ -11,6 +16,7 @@ export interface HostProfile {
   useVirtualDisplay?: boolean;
   codec?: 'hevc' | 'avc';
   renderScale?: number;
+  macAddress?: string;
 }
 
 export interface SshHostProfile {
@@ -28,6 +34,7 @@ export interface RdpHostProfile {
   username: string;
   domain?: string;
   fingerprint?: string;
+  macAddress?: string;
 }
 
 export interface SshQuickKey {
